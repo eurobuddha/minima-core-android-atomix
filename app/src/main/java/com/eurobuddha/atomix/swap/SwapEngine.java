@@ -1146,11 +1146,11 @@ public final class SwapEngine {
 
     static final String NOT_STARTED = "Not started, nothing was locked. ";
     static String noticeWaitMessage() {
-        return NOT_STARTED + "This node's MINIMA is still confirming, and a speck of it is needed to tell the maker about your swap. Start the swap again in a few minutes.";
+        return NOT_STARTED + "The MINIMA in the wallet this app trades from is still confirming, and a speck of it is needed to tell the maker about your swap. Start the swap again in a few minutes.";
     }
     /** {@code faucetError} null = the faucet accepted the request (or was asked in the last ten minutes). RULE 1: the address in full. */
     static String noticeFaucetMessage(String address, String faucetError) {
-        String why = "A swap needs a speck of MINIMA on this node to tell the maker about it, and this node has none. ";
+        String why = "A swap needs a speck of MINIMA in the wallet this app trades from to tell the maker about it, and it has none. ";
         return NOT_STARTED + why + (faucetError == null
                 ? "A little was requested for you from the Minima faucet, to " + address + ". It arrives in a few minutes: then start the swap again."
                 : "The Minima faucet could not help (" + faucetError + "). Send any small amount of MINIMA to " + address + " and start the swap again.");
@@ -1174,7 +1174,9 @@ public final class SwapEngine {
             if ("wait".equals(state)) { SwapLog.w("start refused: MINIMA not spendable yet"); return noticeWaitMessage(); }
             final String[] addr = new String[1];
             final java.util.concurrent.CountDownLatch got = new java.util.concurrent.CountDownLatch(1);
-            minima.nodeAddress(a -> { addr[0] = a; got.countDown(); }, e -> got.countDown());
+            // Owner, 30 Nov 2026: the MINIMA must land where the notice is paid FROM. tradingAddress() and nativeBalance() go
+            // through the same command channel as the notice's `send` (the Trading Account; the main node under a host).
+            minima.tradingAddress(a -> { addr[0] = a; got.countDown(); }, e -> got.countDown());
             if (!got.await(8, java.util.concurrent.TimeUnit.SECONDS) || addr[0] == null) return null;
             if (faucetAskedFor != null && System.currentTimeMillis() - faucetAskedAt < FAUCET_AGAIN_MS) return noticeFaucetMessage(faucetAskedFor, null);
             String err = null;

@@ -433,11 +433,14 @@ public final class MinimaHtlc {
         tokenBalance(activeToken, ok, err);
     }
 
-    /** The node's own MINIMA (0.2.47): what every on-chain message of this app is paid from. */
+    /** The MINIMA every on-chain message of this app is paid from (0.2.47). Read through cmd(), the channel the
+     *  messages' own `send` uses: the Trading Account's wallet (VirtualWallet answers `balance`), or the main node when
+     *  a host (Pandamonium) supplies the channel. NEVER cmdDirect: that is the bare node, whose coins this app cannot send. */
     public void nativeBalance(Consumer<TokenBalance> ok, Consumer<String> err) { tokenBalance(MINIMA_TOKENID, ok, err); }
 
-    /** One of the node's own addresses, Mx form, in full (0.2.47: where the faucet sends a first speck of MINIMA). */
-    public void nodeAddress(Consumer<String> ok, Consumer<String> err) {
+    /** The address the app's own sends are paid from, Mx form, in full (0.2.48; where the faucet's MINIMA must land).
+     *  Same channel as {@link #nativeBalance}: the Trading Account's address (what Deposit shows), never the bare node's. */
+    public void tradingAddress(Consumer<String> ok, Consumer<String> err) {
         cmd("getaddress", r -> {
             JSONObject resp = r.optJSONObject("response");
             String mx = resp == null ? "" : resp.optString("miniaddress", "");
