@@ -852,6 +852,8 @@ public final class SwapEngine {
                         if (market != com.eurobuddha.atomix.TradingContext.active()) { ui.post(() -> cb.err(OtcController.MARKET_ERROR)); return; }
                         final String noGas = ethShortForStart(true);
                         if (noGas != null) { ui.post(() -> cb.err(noGas)); return; }
+                        final String noMinima = noticeMinimaForStart();
+                        if (noMinima != null) { ui.post(() -> cb.err(noMinima)); return; }
                         Credentials creds = wallet.creds();
                         EthHtlc eth = new EthHtlc(rpc, creds, net);
                         BigInteger sellRaw = parseUnits(sellTokenAmount, token.decimals);
@@ -1122,6 +1124,69 @@ public final class SwapEngine {
 
     /** Blocking (io thread only): a fresh read, then the check. */
     private String ethShortForStart(boolean takerLocksOnEthereum) { readStartGas(); return startGasShortfallSeen(takerLocksOnEthereum); }
+
+    // ---- 0.2.47: a buyer needs a speck of MINIMA (owner, 30 Nov 2026) ----
+    // A buyer locks USDT on Ethereum and then TELLS the maker with a 1-nano Minima message (SwapTake). A new user who
+    // arrives with USDT and ETH holds no MINIMA: the message could not be sent, the maker never heard, and the USDT sat
+    // locked until its refund. Seen on chain 30 Nov 2026 (lock 0x035ca490439ff2da261641f11437233824f3c91c53de1b3f61b76d04fc20236f,
+    // no take coin after it). So before anything is locked the node's MINIMA is read, and an empty node is given a
+    // little from the Minima faucet, automatically.
+    static final String FAUCET_API = "https://eurobuddha.com/faucet/api/request";
+    static final long FAUCET_AGAIN_MS = 10 * 60_000L;   // the faucet's own per-address cooldown
+    private volatile long faucetAskedAt;
+    private volatile String faucetAskedFor;
+
+    /** "ok" = the notice can be paid; "wait" = MINIMA is here but not spendable yet; "none" = the node holds none. */
+    static String noticeFunds(String sendable, String confirmed, String unconfirmed) {
+        try {
+            if (new BigDecimal(sendable).compareTo(new BigDecimal(com.eurobuddha.comms.CommsTransport.MESSAGE_AMOUNT)) >= 0) return "ok";
+            return new BigDecimal(confirmed).signum() > 0 || new BigDecimal(unconfirmed).signum() > 0 ? "wait" : "none";
+        } catch (Exception e) { return "ok"; }   // an unreadable balance never blocks a start
+    }
+
+    static final String NOT_STARTED = "Not started, nothing was locked. ";
+    static String noticeWaitMessage() {
+        return NOT_STARTED + "This node's MINIMA is still confirming, and a speck of it is needed to tell the maker about your swap. Start the swap again in a few minutes.";
+    }
+    /** {@code faucetError} null = the faucet accepted the request (or was asked in the last ten minutes). RULE 1: the address in full. */
+    static String noticeFaucetMessage(String address, String faucetError) {
+        String why = "A swap needs a speck of MINIMA on this node to tell the maker about it, and this node has none. ";
+        return NOT_STARTED + why + (faucetError == null
+                ? "A little was requested for you from the Minima faucet, to " + address + ". It arrives in a few minutes: then start the swap again."
+                : "The Minima faucet could not help (" + faucetError + "). Send any small amount of MINIMA to " + address + " and start the swap again.");
+    }
+
+    /** The faucet's refusal as an error, or null when it only says this address was served in the last ten minutes
+     *  ("Faucet is recharging. Try again in N seconds.", controller.js): the MINIMA is already on its way. */
+    static String faucetError(String message) {
+        return message != null && message.toLowerCase(java.util.Locale.ROOT).contains("recharging") ? null : message;
+    }
+
+    /** Blocking (io thread only). null = start. Anything that cannot be read lets the start go on. */
+    private String noticeMinimaForStart() {
+        try {
+            final MinimaHtlc.TokenBalance[] bal = new MinimaHtlc.TokenBalance[1];
+            final java.util.concurrent.CountDownLatch read = new java.util.concurrent.CountDownLatch(1);
+            minima.nativeBalance(b -> { bal[0] = b; read.countDown(); }, e -> read.countDown());
+            if (!read.await(8, java.util.concurrent.TimeUnit.SECONDS) || bal[0] == null) return null;
+            String state = noticeFunds(bal[0].sendable, bal[0].confirmed, bal[0].unconfirmed);
+            if ("ok".equals(state)) return null;
+            if ("wait".equals(state)) { SwapLog.w("start refused: MINIMA not spendable yet"); return noticeWaitMessage(); }
+            final String[] addr = new String[1];
+            final java.util.concurrent.CountDownLatch got = new java.util.concurrent.CountDownLatch(1);
+            minima.nodeAddress(a -> { addr[0] = a; got.countDown(); }, e -> got.countDown());
+            if (!got.await(8, java.util.concurrent.TimeUnit.SECONDS) || addr[0] == null) return null;
+            if (faucetAskedFor != null && System.currentTimeMillis() - faucetAskedAt < FAUCET_AGAIN_MS) return noticeFaucetMessage(faucetAskedFor, null);
+            String err = null;
+            try {
+                JSONObject r = PriceOracle.httpGet(FAUCET_API + "?address=" + java.net.URLEncoder.encode(addr[0], "UTF-8"));
+                if (!r.optBoolean("status", false)) err = faucetError(r.optString("message", "it refused"));
+            } catch (Exception e) { err = e.getMessage() == null ? "no answer" : e.getMessage(); }
+            if (err == null) { faucetAskedAt = System.currentTimeMillis(); faucetAskedFor = addr[0]; }
+            SwapLog.w("start refused: no MINIMA for the take notice; faucet asked for " + addr[0] + (err == null ? "" : ", it said: " + err));
+            return noticeFaucetMessage(addr[0], err);
+        } catch (Exception e) { return null; }
+    }
 
     static String gasShortfallMessage(String shortEth, String ethAddress) {
         return "This swap needs about " + shortEth + " more ETH for gas. Send ETH on Ethereum to "

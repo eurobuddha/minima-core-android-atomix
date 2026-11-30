@@ -433,6 +433,18 @@ public final class MinimaHtlc {
         tokenBalance(activeToken, ok, err);
     }
 
+    /** The node's own MINIMA (0.2.47): what every on-chain message of this app is paid from. */
+    public void nativeBalance(Consumer<TokenBalance> ok, Consumer<String> err) { tokenBalance(MINIMA_TOKENID, ok, err); }
+
+    /** One of the node's own addresses, Mx form, in full (0.2.47: where the faucet sends a first speck of MINIMA). */
+    public void nodeAddress(Consumer<String> ok, Consumer<String> err) {
+        cmd("getaddress", r -> {
+            JSONObject resp = r.optJSONObject("response");
+            String mx = resp == null ? "" : resp.optString("miniaddress", "");
+            if (mx.matches("Mx[0-9A-Z]{20,80}")) ok.accept(mx); else err.accept("getaddress returned no address");
+        }, err);
+    }
+
     private void tokenBalance(String token, Consumer<TokenBalance> ok, Consumer<String> err) {
         cmd("balance tokenid:" + token, r -> {
             final TokenBalance balance;

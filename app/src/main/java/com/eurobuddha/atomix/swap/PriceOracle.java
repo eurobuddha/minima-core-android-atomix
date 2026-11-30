@@ -328,7 +328,7 @@ public final class PriceOracle {
         } catch (Exception e) { return 0; }
     }
 
-    private static JSONObject httpGet(String u) throws IOException {
+    static JSONObject httpGet(String u) throws IOException {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(u).openConnection();
