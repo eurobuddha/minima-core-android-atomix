@@ -1867,6 +1867,19 @@ public class MainActivity extends AppCompatActivity {
 
     private void startSwap(Order maker, String symbol, boolean sellMinima, String minima, String usdt) {
         orderStatus = "Starting swap…"; render();
+        if (sellMinima && engine != null) {
+            // 0.2.52: a fresh read of what the wallet can SEND, before anything is reserved or recorded — up front, no
+            // waiting. An unreadable balance never blocks: the node decides, and a refusal now closes its row at once.
+            engine.sendableShortfall(minima, shortBy -> {
+                if (shortBy != null) { orderStatus = SwapEngine.notSendableMessage(shortBy); render(); return; }
+                startCheckedSwap(maker, symbol, true, minima, usdt);
+            }, unreadable -> startCheckedSwap(maker, symbol, true, minima, usdt));
+            return;
+        }
+        startCheckedSwap(maker, symbol, sellMinima, minima, usdt);
+    }
+
+    private void startCheckedSwap(Order maker, String symbol, boolean sellMinima, String minima, String usdt) {
         startLeg(maker, symbol, sellMinima, minima, usdt, new SwapEngine.StartCb() {
             @Override public void ok(String hash) {
                 orderStatus = "✓ Swap started — leg 1 locked. Watching for the counterparty.";
@@ -1969,12 +1982,35 @@ public class MainActivity extends AppCompatActivity {
         }
         final SweepLeg leg = sweepRun.legs.get(sweepIdx);
         final int shown = sweepIdx + 1;
+        final int idxAtStart = sweepIdx;
+        if (!sell || sweepIdx == 0) { lockSweepLeg(leg, sell, total, shown, idxAtStart); return; }
+
+        // 0.2.52: a SELL part after the first starts only once the wallet can SPEND it. Part N's lock is confirmed at
+        // depth 1, but the wallet spends a coin only at depth 3, so N's change is not spendable yet (live 30 Nov 2026:
+        // "send: Insufficient funds.. you only have 95.68826522 require:110.092292"). Wait, bounded; else stop and say why.
+        orderStatus = "Sweeping — waiting for part " + sweepOk + "'s change to become spendable before part " + shown + " of " + total + "…"; render();
+        if (sweepWatchdog != null) ui.removeCallbacks(sweepWatchdog);
+        sweepWatchdog = () -> {   // a hung balance read must still release SWEEP_ACTIVE
+            if (sweepRun != null && sweepIdx == idxAtStart) {
+                orderStatus = SwapEngine.sweepStoppedForFunds(sweepOk, total, "no answer from the wallet");
+                endSweep();
+            }
+        };
+        ui.postDelayed(sweepWatchdog, SwapEngine.SENDABLE_WAIT_MS + SWEEP_LEG_TIMEOUT_MS);
+        engine.awaitSendable(leg.minima, SwapEngine.SENDABLE_WAIT_MS, () -> sweepRun != null && sweepIdx == idxAtStart, why -> {
+            if (sweepRun == null || sweepIdx != idxAtStart) return;
+            if (why != null) { orderStatus = SwapEngine.sweepStoppedForFunds(sweepOk, total, why); endSweep(); return; }
+            lockSweepLeg(leg, true, total, shown, idxAtStart);
+        });
+    }
+
+    /** Lock one sweep part (the funds gate, if any, already passed). */
+    private void lockSweepLeg(SweepLeg leg, boolean sell, int total, int shown, int idxAtStart) {
         orderStatus = "Sweeping — locking part " + shown + " of " + total + " (best price first)…"; render();
 
         // Watchdog: if THIS leg's start neither ok's nor err's (a node hang drops the callback), release the wire so
         // claim/refund polling resumes — a stuck sweepRun would otherwise starve every in-flight swap indefinitely.
         if (sweepWatchdog != null) ui.removeCallbacks(sweepWatchdog);
-        final int idxAtStart = sweepIdx;
         sweepWatchdog = () -> {
             if (sweepRun != null && sweepIdx == idxAtStart) {
                 orderStatus = "Sweep stalled at part " + shown + " (no response) — stopped. Locked parts continue; unmatched auto-refund.";
@@ -2824,6 +2860,8 @@ public class MainActivity extends AppCompatActivity {
             box.addView(which);
             if (SwapDb.ST_REFUNDED.equals(sw.status)) {
                 box.addView(stagePill("Timed out — " + sw.sellAmount + " " + TradingContext.shown(sw.sellToken) + " refunded", STG_WARN));
+            } else if (neverLocked(sw) != null) {
+                box.addView(stagePill("Not locked — nothing of your " + sw.sellAmount + " " + TradingContext.shown(sw.sellToken) + " was sent", STG_WARN));
             } else {
                 int active = stageIndex(sw.status);   // index of the first not-yet-done leg
                 box.addView(stagePill("Locked your " + sw.sellAmount + " " + TradingContext.shown(sw.sellToken), legState(1, active)));
@@ -3781,6 +3819,8 @@ public class MainActivity extends AppCompatActivity {
     /** Plain-language description of where a swap is, so "waiting" isn't ambiguous. */
     private String statusDetail(SwapDb.Swap s) {
         boolean initiator = "INITIATOR".equals(s.role);
+        String never = neverLocked(s);
+        if (never != null) return never;   // 0.2.52: closed as never locked — say so, in the node's words when known
         switch (s.status) {
             case SwapDb.ST_STARTED:
                 return "Locked your " + s.sellAmount + " " + TradingContext.shown(s.sellToken) + " — waiting for the counterparty to lock their side.";
@@ -3798,7 +3838,13 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    /** Why this row was closed as never locked (SwapEngine.neverLockedReason), or null. */
+    private String neverLocked(SwapDb.Swap s) {
+        return db == null || !SwapDb.ST_ERROR.equals(s.status) ? null : SwapEngine.neverLockedReason(db.getEvents(s.hash));
+    }
+
     private String statusLabel(SwapDb.Swap s) {
+        if (neverLocked(s) != null) return "not locked";
         switch (s.status) {
             case SwapDb.ST_STARTED:  return "waiting";
             case SwapDb.ST_LOCKED:   return "locked";
@@ -3823,6 +3869,7 @@ public class MainActivity extends AppCompatActivity {
     private String countdown(SwapDb.Swap s) {
         if (SwapDb.ST_COMPLETE.equals(s.status)) return "done";
         if (SwapDb.ST_REFUNDED.equals(s.status)) return "reclaimed";
+        if (neverLocked(s) != null) return "nothing locked";
         if (s.myTimelock <= 0) return "";
         if (s.myLegIsMinima) {
             return "refundable at block " + s.myTimelock;

@@ -91,7 +91,36 @@ public final class MinimaHtlc {
     public interface SetupCb { void ok(String address, String pubkey); void err(String msg); }
     public interface SecretCb { void ok(String secret, String hash); void err(String msg); }
     public interface BlockCb { void ok(int block); void err(String msg); }
-    public interface PostCb { void ok(String txpowid); void err(String msg); }
+    public interface PostCb {
+        void ok(String txpowid); void err(String msg);
+        /** 0.2.52: the node DEFINITELY refused the write — a complete reply with status:false, an error in the node's own
+         *  words and nothing posted ({@link #definiteRefusal}). Only {@link #lock} reports it; every other outcome,
+         *  unknown ones included, stays on {@link #err}. Default = {@link #err}, so no other caller changes. */
+        default void refused(String msg) { err(msg); }
+    }
+
+    /** 0.2.52: true only when {@code reply} proves nothing was posted: {@code status} is the boolean false, it is not
+     *  {@code pending}, it carries an error in words ({@code error}, else {@code message} — the node's `send` says
+     *  "Insufficient funds.. you only have X require:Y" under {@code message}), it carries no txpowid, and those words
+     *  neither name a transaction id nor speak of a post, a mine, a timeout or an unknown outcome. Everything else —
+     *  a timeout, a dropped callback ({@code NodeApi} onError), a reply with a txpowid, {@code istransaction:false}
+     *  (asynchronous mining, a SUCCESS), a malformed reply, the Trading Account's "UNCERTAIN" / "did not accept" /
+     *  "posted a different transaction" — is NOT a refusal: the lock may have landed. */
+    static boolean definiteRefusal(JSONObject reply) {
+        if (reply == null || !Boolean.FALSE.equals(reply.opt("status")) || Boolean.TRUE.equals(reply.opt("pending"))) return false;
+        if (reply.has("txpowid")) return false;
+        Object resp = reply.opt("response");
+        if (resp instanceof JSONObject && (((JSONObject) resp).has("txpowid") || ((JSONObject) resp).has("txpow"))) return false;
+        Object words = reply.opt("error");
+        if (!(words instanceof String) || ((String) words).trim().isEmpty()) words = reply.opt("message");
+        if (!(words instanceof String) || ((String) words).trim().isEmpty()) return false;
+        String w = ((String) words).toLowerCase(java.util.Locale.ROOT);
+        if (w.matches("(?s).*0x[0-9a-f]{64}.*")) return false;   // names a transaction: not provably unposted
+        for (String maybe : MAYBE_POSTED) if (w.contains(maybe)) return false;
+        return true;
+    }
+    private static final String[] MAYBE_POSTED = {"post", "uncertain", "unknown", "may ", "accept", "check your coins",
+            "to mine", "mining", "timeout", "timed out", "time out", "interfer", "pending"};
     public interface KeysCb {
         void ok(java.util.Set<String> pubkeys); void err(String msg);
         /** The same read with its completeness verdict, for IdentityWatch: {@code complete} only when every element
@@ -326,10 +355,11 @@ public final class MinimaHtlc {
                 + " state:" + state.toString() + " tokenid:" + token;
         // M1: a `send` SIGNS on the node, so it must go through SignGate like every other signing path — a
         // user-initiated lock can otherwise sign a one-time key leaf concurrently with an autonomous claim/refund.
-        runSigned(send, r -> {
+        // 0.2.52: a definite refusal of the send (definiteRefusal) goes to cb.refused, so the caller can close the row.
+        runSeq(java.util.Collections.singletonList(send), null, r -> {
             JSONObject resp = r.optJSONObject("response");
             cb.ok(resp == null ? "" : resp.optString("txpowid", ""));
-        }, cb::err);
+        }, cb::err, cb::refused);
         });
     }
 
@@ -776,9 +806,19 @@ public final class MinimaHtlc {
     }
     private void cmd(String command, java.util.function.BooleanSupplier authorized,
                      Consumer<JSONObject> ok, Consumer<String> err) {
+        cmd(command, authorized, ok, err, null);
+    }
+    /** {@code refused} (nullable) takes a status:false reply that {@link #definiteRefusal} proves unposted; without it,
+     *  or for any other failure, {@code err} — as before. */
+    private void cmd(String command, java.util.function.BooleanSupplier authorized,
+                     Consumer<JSONObject> ok, Consumer<String> err, Consumer<String> refused) {
         NodeApi.Cb callback = new NodeApi.Cb() {
             @Override public void onResult(JSONObject j) {
-                if (!j.optBoolean("status", true)) { err.accept(shortCmd(command) + ": " + j.optString("error", j.optString("message", "command failed"))); return; }
+                if (!j.optBoolean("status", true)) {
+                    String words = shortCmd(command) + ": " + j.optString("error", j.optString("message", "command failed"));
+                    if (refused != null && definiteRefusal(j)) refused.accept(words); else err.accept(words);
+                    return;
+                }
                 ok.accept(j);
             }
             @Override public void onError(String m) { err.accept(m); }
@@ -802,9 +842,15 @@ public final class MinimaHtlc {
     }
     private void runSeq(List<String> cmds, java.util.function.BooleanSupplier authorized,
                         Consumer<JSONObject> finalOk, Consumer<String> err) {
+        runSeq(cmds, authorized, finalOk, err, null);
+    }
+    /** {@code refused} (nullable) applies to the LAST command only — see {@link #cmd}. */
+    private void runSeq(List<String> cmds, java.util.function.BooleanSupplier authorized,
+                        Consumer<JSONObject> finalOk, Consumer<String> err, Consumer<String> refused) {
         com.eurobuddha.comms.SignGate.submit(gate -> runSeqAt(cmds, 0, authorized,
                 r -> { gate.free(); finalOk.accept(r); },
-                e -> { gate.free(); err.accept(e); }));
+                e -> { gate.free(); err.accept(e); },
+                refused == null ? null : e -> { gate.free(); refused.accept(e); }));
     }
 
     /** A single node command that SIGNS on the node ({@code send} or {@code consolidate}) — gated through {@link
@@ -814,15 +860,16 @@ public final class MinimaHtlc {
         runSeq(java.util.Collections.singletonList(sendCmd), ok, err);
     }
     private void runSeqAt(List<String> cmds, int i, java.util.function.BooleanSupplier authorized,
-                          Consumer<JSONObject> finalOk, Consumer<String> err) {
+                          Consumer<JSONObject> finalOk, Consumer<String> err, Consumer<String> refused) {
+        boolean last = i == cmds.size() - 1;
         cmd(cmds.get(i), authorized, resp -> {
             if (cmds.get(i).startsWith("txncheck ")) {
                 String invalid = transactionCheckFailure(resp);
                 if (invalid != null) { err.accept(invalid); return; }
             }
-            if (i == cmds.size() - 1) finalOk.accept(resp);
-            else runSeqAt(cmds, i + 1, authorized, finalOk, err);
-        }, err);
+            if (last) finalOk.accept(resp);
+            else runSeqAt(cmds, i + 1, authorized, finalOk, err, refused);
+        }, err, last ? refused : null);
     }
 
     /** Small read-only receipt lookup. A locally mined TxPoW is not necessarily on-chain. */

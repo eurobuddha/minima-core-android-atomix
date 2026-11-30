@@ -625,6 +625,7 @@ public final class SwapEngine {
         }
         Deadlines d = deadlines(s);
         if (d == null || s.status == null || SwapDb.ST_COMPLETE.equals(s.status) || SwapDb.ST_REFUNDED.equals(s.status)) return v;
+        if (neverLockedReason(events) != null) return v;   // 0.2.52: nothing was locked — no deadline, no refund to offer
         long now = d.blocks ? block : nowUnix;
         if (now <= 0) return v;
         v.refundOpen = now >= d.refundAt;
@@ -787,7 +788,10 @@ public final class SwapEngine {
                                 db.logEvent(hash, SwapDb.EV_STARTED, "minima", sellMinima, txpowid);
                                 cb.ok(hash);
                             }
+                            // Any outcome that may have posted (timeout, lost reply, uncertain): the row stays open.
                             @Override public void err(String m) { cb.err(m); }
+                            // 0.2.52: the node DEFINITELY refused (MinimaHtlc.definiteRefusal) — close the row now.
+                            @Override public void refused(String m) { closeRefusedLock(hash, m); cb.err(m); }
                         });
                     }
                     @Override public void err(String m) { cb.err(m); }
@@ -795,6 +799,37 @@ public final class SwapEngine {
             }
             @Override public void err(String m) { cb.err(m); }
         });
+    }
+
+    /** The note of an {@link SwapDb#EV_NEVER_LOCKED} written for a Minima lock the node refused; the node's words follow. */
+    static final String REFUSED_NOTE = "the node refused the lock, nothing was posted: ";
+
+    /** 0.2.52: the node DEFINITELY refused my Minima lock ({@link MinimaHtlc.PostCb#refused}). The row and secret were
+     *  written before the send (M2), so without this it waited "for the maker" forever (live 30 Nov 2026: part 2 of a
+     *  sweep, "send: Insufficient funds.. you only have 95.68826522 require:110.092292"). Same vocabulary as the
+     *  Ethereum never-locked rule: the evidence event first, then ERROR. Only a STARTED row with no acknowledged lock. */
+    private void closeRefusedLock(String hash, String nodeWords) {
+        SwapDb.Swap cur = db.getSwap(hash);
+        if (cur == null || !SwapDb.ST_STARTED.equals(cur.status) || db.hasEvent(hash, SwapDb.EV_STARTED)
+                || db.hasEvent(hash, SwapDb.EV_NEVER_LOCKED)) return;
+        db.logEvent(hash, SwapDb.EV_NEVER_LOCKED, "minima", "", REFUSED_NOTE + nodeWords);
+        db.setSwapStatus(hash, SwapDb.ST_ERROR);
+        SwapLog.w("swap " + hash + ": " + REFUSED_NOTE + nodeWords);
+        notifier.onSwapsChanged();
+    }
+
+    /** What a swap card / report says about a row closed as never locked, or null: the node's own words when it refused
+     *  the lock, otherwise that no lock was ever found on chain (the full evidence is in the inspect report). */
+    public static String neverLockedReason(java.util.List<SwapDb.Event> events) {
+        if (events == null) return null;
+        for (SwapDb.Event e : events) {
+            if (!SwapDb.EV_NEVER_LOCKED.equals(e.event)) continue;
+            String note = e.note == null ? "" : e.note;
+            if (note.startsWith(REFUSED_NOTE))
+                return "Nothing was ever locked. The node refused the lock: " + note.substring(REFUSED_NOTE.length());
+            return "Nothing was ever locked. No lock for this swap was found on chain, well past its timelock.";
+        }
+        return null;
     }
 
     /** I give an ERC20 token, want mxUSDT. I lock the ERC20 FIRST (now+7200s) and generate the secret. */
@@ -991,6 +1026,8 @@ public final class SwapEngine {
                     : "FAILED — " + scanError + ". Leg presence is unknown; this is not evidence of a missing or spent coin."));
             if (block > 0) L.add("Node block: " + block + " · recorded refund block: " + (s.myLegIsMinima ? s.myTimelock : "not your Minima leg"));
             EthHtlc eth = new EthHtlc(rpc, wallet.creds(), net);
+            final java.util.List<SwapDb.Event> events = db.getEvents(hash);
+            final String neverLocked = neverLockedReason(events);
 
             // ---- my leg ----
             if (s.myLegIsMinima) {
@@ -999,6 +1036,9 @@ public final class SwapEngine {
                     int tl = parseInt(MinimaHtlc.stateAt(myMin, 3));
                     L.add(myLeg + "LOCKED — refundable at block " + tl
                             + (block > 0 ? " (~" + Math.max(0, (tl - block)) * 50 / 60 + " min)" : ""));
+                } else if (neverLocked != null) {
+                    L.add(myLeg + "NOT LOCKED. " + neverLocked);
+                    for (SwapDb.Event e : events) if (SwapDb.EV_NEVER_LOCKED.equals(e.event)) L.add("Evidence: " + e.note);
                 } else if (scanError != null) {
                     L.add(myLeg + "UNKNOWN — node lookup failed");
                 } else if (SwapDb.ST_REFUNDED.equals(s.status)) {
@@ -1058,14 +1098,14 @@ public final class SwapEngine {
 
             L.add("• Secret: " + (secretKnown ? "known locally; collection also requires a valid matching leg" : "not revealed yet"));
             int recorded = 0;
-            for (SwapDb.Event e : db.getEvents(hash)) {
+            for (SwapDb.Event e : events) {
                 if (e.note != null && MinimaHtlc.isHex(e.note)) { L.add("Recorded " + e.event + " transaction: " + e.note); recorded++; }
                 String n = e.note == null ? "" : e.note.toLowerCase();
                 if (n.contains("mismatch") || n.contains("invalid") || n.contains("incorrect")
                         || n.contains("too close") || n.contains("fail")) L.add("⚠ " + e.note);
             }
             L.add(recordedTxnSummary(recorded));
-            if (!SwapDb.ST_COMPLETE.equals(s.status) && !SwapDb.ST_REFUNDED.equals(s.status))
+            if (!SwapDb.ST_COMPLETE.equals(s.status) && !SwapDb.ST_REFUNDED.equals(s.status) && neverLocked == null)
                 L.add("(swaps take a few minutes — ~90s polls + 2 confirmations + on-phone PoW per step)");
         } catch (Exception e) {
             L.add("Check failed (RPC/node): " + e.getMessage());
@@ -1195,6 +1235,64 @@ public final class SwapEngine {
             SwapLog.w("start refused: no MINIMA for the take notice; faucet asked for " + addr[0] + (err == null ? "" : ", it said: " + err));
             return noticeFaucetMessage(addr[0], err);
         } catch (Exception e) { return null; }
+    }
+
+    // ---- 0.2.52: a sell waits for SPENDABLE funds (live 30 Nov 2026) ----
+    // A sell sweep started part 2 once part 1's lock had ONE confirmation, but the wallet spends a coin only at depth 3
+    // (the node's MINIMA_CONFIRM_DEPTH; VirtualWallet's `sendable` likewise), so part 1's CHANGE was not spendable yet and
+    // the node refused part 2: "send: Insufficient funds.. you only have 95.68826522 require:110.092292".
+    public static final long SENDABLE_POLL_MS = 10_000, SENDABLE_WAIT_MS = 5 * 60_000;
+
+    /** null = {@code sendable} covers {@code need}; otherwise the shortfall in exact figures. Compared as BigDecimal; an
+     *  unreadable figure never covers. */
+    static String sendableShortfall(String sendable, String need, String label) {
+        try {
+            if (new BigDecimal(sendable.trim()).compareTo(new BigDecimal(need.trim())) >= 0) return null;
+        } catch (RuntimeException unreadable) { /* falls through: not covered */ }
+        return "have " + sendable + " " + label + " spendable, need " + need + " " + label;
+    }
+
+    /** ONE read of the wallet's SENDABLE balance of the active token — through {@link MinimaHtlc#tokenBalance}, the
+     *  command channel the lock's own `send` uses (the Trading Account, or the node a host supplies; never cmdDirect,
+     *  the bare node whose coins this app cannot send). {@code shortBy}: null = it covers {@code amount}, else the
+     *  shortfall ("have X MxUSD spendable, need Y MxUSD"). {@code unreadable}: the read failed — nothing is known. A
+     *  host's single-sell path calls this before {@link #startMinimaToErc20}, never inside it. */
+    public void sendableShortfall(String amount, java.util.function.Consumer<String> shortBy, java.util.function.Consumer<String> unreadable) {
+        final String label = com.eurobuddha.atomix.TradingContext.shown(com.eurobuddha.atomix.TradingContext.active().coinLabel);
+        minima.tokenBalance(b -> shortBy.accept(sendableShortfall(b.sendable, amount, label)), unreadable);
+    }
+
+    /** For a SELL SWEEP, before each part after the first (a host's own sweep calls this exactly so): {@code done} gets
+     *  null once the wallet's SENDABLE balance covers {@code amount}, or — after {@code maxWaitMs} of reads every
+     *  {@link #SENDABLE_POLL_MS} (0 = one read) — why not, with exact figures. A failed read is retried like a short
+     *  one; if the last read failed, the reason says so. {@code live} false stops it silently (sweep torn down). */
+    public void awaitSendable(String amount, long maxWaitMs, java.util.function.BooleanSupplier live, java.util.function.Consumer<String> done) {
+        readSendable(amount, (int) Math.max(0, maxWaitMs / SENDABLE_POLL_MS), live, done);
+    }
+
+    private void readSendable(String amount, int retriesLeft, java.util.function.BooleanSupplier live, java.util.function.Consumer<String> done) {
+        if (live != null && !live.getAsBoolean()) return;
+        java.util.function.Consumer<String> after = why -> {
+            if (live != null && !live.getAsBoolean()) return;
+            if (why == null || retriesLeft <= 0) { done.accept(why); return; }
+            ui.postDelayed(() -> readSendable(amount, retriesLeft - 1, live, done), SENDABLE_POLL_MS);
+        };
+        sendableShortfall(amount, after, e -> after.accept("the wallet balance could not be read: " + e));
+    }
+
+    /** What a sell sweep says when it stops for funds: how many parts were sent, which were NOT, and why. */
+    public static String sweepStoppedForFunds(int partsSent, int totalParts, String why) {
+        int next = partsSent + 1;
+        String notSent = next == totalParts ? "Part " + next + " of " + totalParts + " was NOT sent"
+                : "Parts " + next + " to " + totalParts + " of " + totalParts + " were NOT sent";
+        return "Sweep stopped — " + partsSent + " of " + totalParts + (totalParts == 1 ? " part" : " parts") + " sent. " + notSent
+                + ": the wallet's change from the last part had not become spendable in time (" + why + ")."
+                + (partsSent > 0 ? " The parts sent continue; unmatched ones refund automatically." : "");
+    }
+
+    /** What a single sell says when the wallet cannot send it now. Nothing was reserved, recorded or locked. */
+    public static String notSendableMessage(String shortBy) {
+        return NOT_STARTED + "The wallet cannot send this sell now: " + shortBy + ".";
     }
 
     static String gasShortfallMessage(String shortEth, String ethAddress) {
@@ -2155,7 +2253,8 @@ public final class SwapEngine {
      *  {@link SwapDb#EV_NEVER_LOCKED} event naming both endpoints and what each read). Any read failure or
      *  disagreement leaves it as it is; the next pair is tried after the retry window. (package-private for tests) */
     void finalizeIfNeverLocked(EthHtlc eth, SwapDb.Swap s) {
-        if (s.myLegIsMinima || s.myTimelock <= 0 || !ownEthLockPending(s.status)) return;
+        if (s.myLegIsMinima) { finalizeIfMinimaNeverLocked(s); return; }
+        if (s.myTimelock <= 0 || !ownEthLockPending(s.status)) return;
         long notBefore = s.myTimelock + NEVER_LOCKED_MARGIN_SECS;
         if (nowUnix() <= notBefore || !tryEthAttempt("neverLocked:" + s.hash)) return;
         String evidence = null;
@@ -2179,6 +2278,72 @@ public final class SwapEngine {
         db.setSwapStatus(s.hash, SwapDb.ST_ERROR);
         SwapLog.w("swap " + s.hash + ": ETH lock never landed — " + evidence);
         ui.post(notifier::onSwapsChanged);
+    }
+
+    /** 0.2.52, the Minima twin of the rule above: a SELL I started whose Minima lock never landed (a refused send before
+     *  0.2.52, or a reply lost on a lock that never mined) stays STARTED, "waiting for the maker", forever. Called from
+     *  {@link #checkEthContractFor} only when the Ethereum read for its hash returned NO contract. {@link
+     *  #minimaGhostEvidence} decides from the row and its recorded chain evidence; then the evidence event first, then
+     *  ERROR, exactly as above. Nothing here reads a chain or moves a coin, and every refund path keeps running for an
+     *  ERROR row (sweepExpiredMinima, scanMyHtlcByKey), so a lock that lands after this is still refunded. */
+    private void finalizeIfMinimaNeverLocked(SwapDb.Swap s) {
+        if (s.hash == null) return;
+        final String evidence = minimaGhostEvidence(s, db.getEvents(s.hash), db.rememberedLockCoin(s.hash), EthHtlc.contractId(s.hash));
+        if (evidence == null) return;
+        SwapDb.Swap cur = db.getSwap(s.hash);
+        if (cur == null || !SwapDb.ST_STARTED.equals(cur.status) || db.hasEvent(s.hash, SwapDb.EV_NEVER_LOCKED)) return;
+        db.logEvent(s.hash, SwapDb.EV_NEVER_LOCKED, "minima", "", evidence);
+        db.setSwapStatus(s.hash, SwapDb.ST_ERROR);
+        SwapLog.w("swap " + s.hash + ": Minima lock never landed — " + evidence);
+        ui.post(notifier::onSwapsChanged);
+    }
+
+    /** Events that show a lock existed, moved, or that the secret left this device: any one of them and the row is never
+     *  called never-locked. */
+    private static final java.util.Set<String> LOCK_EXISTED = new java.util.HashSet<>(java.util.Arrays.asList(
+            SwapDb.EV_STARTED, SwapDb.EV_CPSENT, SwapDb.EV_COLLECT, SwapDb.EV_EXPIRED, SwapDb.EV_MINIMA_CLAIM_SUBMITTED,
+            SwapDb.EV_MINIMA_REFUND_SUBMITTED, SwapDb.EV_SECRET_OUT, SwapDb.EV_REFUND_SENT, SwapDb.EV_LOCK_SPENT,
+            SwapDb.EV_LOCK_PRESENT, SwapDb.EV_ETH_LEG_REFUNDED, SwapDb.EV_NEVER_LOCKED));
+
+    private static final java.util.regex.Pattern ABSENT_BLOCKS = java.util.regex.Pattern.compile("read at minima blocks (\\d{1,18}) and (\\d{1,18})");
+
+    /** The evidence that the sell {@code s} never locked anything, or null. ALL of:
+     *  <ol><li>a sell I started: role INITIATOR, direction MINIMA_TO_ERC20, my leg Minima, status STARTED, a timelock;</li>
+     *  <li>no lock coin ever recorded ({@link SwapDb#rememberLockCoin} is written the first time ANY scan sees my lock);</li>
+     *  <li>none of {@link #LOCK_EXISTED}: no acknowledged lock, claim, refund, collect, revealed secret, "present"
+     *      reading, spent reading or Ethereum-leg event;</li>
+     *  <li>{@link SwapDb#EV_LOCK_ABSENT}: two readings at live chain tips at least {@link #LOCK_GONE_CONFIRM_BLOCKS}
+     *      apart, the first at least {@link #REFUND_EVIDENCE_MARGIN_BLOCKS} (~1 h) past the timelock, each made only after a deep scan (both HTLC addresses, depth
+     *      {@link #REFUND_SCAN_DEPTH}, megammr) found nothing, each a depth-free {@code coins relevant:true} read of both
+     *      HTLC addresses filtered by the hash that found no lock of mine, the second after the node's keys were re-read
+     *      (see {@link #observeLock}). Every read failure wrote nothing, so a failure can never reach here;</li>
+     *  <li>the caller's Ethereum read found no contract for the hash ({@code contractId}): the secret never went into a
+     *      contract, so no maker could have claimed my lock with it.</li></ol>
+     *  Why depth is covered: the deep scan alone only reaches {@link #REFUND_SCAN_DEPTH} blocks back (past
+     *  myTimelock − {@link #TIMELOCK_BLOCKS} + {@link #REFUND_SCAN_DEPTH} a lock made at the start would be older than
+     *  its walk, unless the node runs MegaMMR), so it is NOT the absence evidence. The relevant:true read is: the node
+     *  carries an unspent coin holding my key forward at any age, so it covers the lock's whole possible lifetime (no
+     *  lock can predate the row). A lock that existed and was SPENT is excluded by 3, 4 and 6: my own refund records the
+     *  coin and its events, and a maker's claim needs the secret, which leaves only through my Ethereum withdraw (status
+     *  CLAIMING, EV_SECRET_OUT, and a contract). Package-private for tests. */
+    static String minimaGhostEvidence(SwapDb.Swap s, java.util.List<SwapDb.Event> events, JSONObject rememberedCoin,
+                                      String contractId) {
+        if (s == null || s.hash == null || !"INITIATOR".equals(s.role) || !"MINIMA_TO_ERC20".equals(s.direction)
+                || !s.myLegIsMinima || !SwapDb.ST_STARTED.equals(s.status) || s.myTimelock <= 0) return null;
+        long notBefore = s.myTimelock + REFUND_EVIDENCE_MARGIN_BLOCKS;
+        if (rememberedCoin != null || events == null) return null;
+        String absent = null;
+        for (SwapDb.Event e : events) {
+            if (LOCK_EXISTED.contains(e.event)) return null;
+            if (SwapDb.EV_LOCK_ABSENT.equals(e.event) && absent == null) absent = e.note;
+        }
+        if (absent == null) return null;
+        java.util.regex.Matcher m = ABSENT_BLOCKS.matcher(absent);
+        if (!m.find()) return null;
+        long first = Long.parseLong(m.group(1)), second = Long.parseLong(m.group(2));
+        if (first < notBefore || second < first + LOCK_GONE_CONFIRM_BLOCKS) return null;
+        return "no lock found on chain: " + absent + "; no lock coin ever recorded; getContract " + contractId
+                + " returned no contract; both readings past timelock " + s.myTimelock + " + " + REFUND_EVIDENCE_MARGIN_BLOCKS + " blocks";
     }
 
     private static boolean ownEthLockPending(String status) {
