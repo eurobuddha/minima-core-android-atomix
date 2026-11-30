@@ -107,7 +107,14 @@ public class MainActivity extends AppCompatActivity {
     private static final long SWEEP_CONFIRM_WATCHDOG_MS = 300_000; // SELL confirm-phase watchdog: confirmMyLock hangs (> the try-budget below)
     private static final long SWEEP_CONFIRM_INTERVAL_MS = 8_000; // SELL poll cadence while waiting for a leg's mxUSDT lock to hit chain
     private static final int  SWEEP_CONFIRM_TRIES = 30;         // ~4 min budget (SELL-only) — a coinage:1 lock lands in ~1 block
-    static final long REPUBLISH_INTERVAL_MS = 30 * 60_000;   // keep a published order live + fresh (bridge uses 30m)
+    /** Keep a published order live: re-publish once this long has passed since the last CONFIRMED publish — the signed
+     *  promise {@link Order#KEEPALIVE_SECS} less {@link Order#REPUBLISH_EARLY_SECS} (600 s against ka 900), so a live
+     *  maker never blinks out of a taker's 24-block window. The 15-min Doze heartbeat (HeartbeatReceiver = the promise)
+     *  still finds it due after a publish that took up to NodeApi's 3-min write timeout to confirm; were the gate the
+     *  full 15 min, a dozing maker would publish every other heartbeat (30 min) and drop out of every book. */
+    static final long REPUBLISH_INTERVAL_MS = (Order.KEEPALIVE_SECS - Order.REPUBLISH_EARLY_SECS) * 1000L;
+    /** The OTC availability board has no keep-alive promise and is read 1 h deep: its cadence stays 30 min. */
+    static final long OTC_REPUBLISH_INTERVAL_MS = 30 * 60_000;
     private static final long TERMINAL_GRACE_MS = 10 * 60_000;   // Activity-tab history: finished swaps auto-hide after this
     private static final long SWAP_PANEL_GRACE_MS = 30_000;       // Swap-tab panel: a just-finished swap shows only this long, then clears
 
@@ -1165,7 +1172,7 @@ public class MainActivity extends AppCompatActivity {
                         ? "✓ Order live — pegged to " + PriceOracle.source() + " (feed stale — defensive spread; auto-tightens when it recovers)"
                         : peg == PriceOracle.PEG_APPLIED
                         ? "✓ Order live — pegged to " + PriceOracle.source() + " (mid " + fmtPrice(PriceOracle.mid()) + "), auto-reprices"
-                        : "✓ Order published — auto-refreshes every 30 min");
+                        : "✓ Order published — auto-refreshes every " + (Order.KEEPALIVE_SECS / 60) + " min");
                 render(); ui.postDelayed(MainActivity.this::scanOrderBook, 2000);
             }
             @Override public void onFailed(String message) { orderStatus = "Publish failed: " + message; SwapLog.w("fg manual publish FAIL: " + message); render(); }
@@ -1180,10 +1187,10 @@ public class MainActivity extends AppCompatActivity {
         return status + "\n" + Order.floorNote(o.floorDropped, false);
     }
 
-    /** Keep a published order live + its advertised size current: re-publish ~every 30 min (fresh sendable),
+    /** Keep a published order live + its advertised size current: re-publish within every Order.KEEPALIVE_SECS (fresh sendable),
      *  or NOW when the pegged oracle price has moved past the reprice threshold / the feed just recovered.
      *  Runs off {@code last_publish_ok} (stamped ONLY on a confirmed publish) — a failed attempt retries on
-     *  the next 90s tick instead of silently suppressing the keep-alive for 30 min. */
+     *  the next 90s tick instead of silently suppressing the keep-alive for a whole interval. */
     private void maybeAutoRepublish() {
         if (IdentityWatch.halted()) { SwapLog.skip("fgpub", "HALTED: app keys do not match the node"); return; }
         if (Handover.active()) return;   // handed over to Dexicon — no market from this app
@@ -1276,7 +1283,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** Push a just-saved order to the book NOW so an edit — especially DISABLE — takes effect in seconds, not
-     *  after the ~30-min auto-republish or the ~1-h coin age-out. A still-liquid order re-publishes (update); an
+     *  after the next auto-republish or the coin's keep-alive window (Order.liveWindowBlocks). A still-liquid order re-publishes (update); an
      *  emptied/disabled one publishes an empty order as a TOMBSTONE (freshest-per-signer + empty effectiveBids/
      *  Asks ⇒ peers drop my liquidity on their next scan) and stops auto-publishing. Only runs for a LIVE order. */
     private void pushOrderEdit(Order o) {
@@ -1605,7 +1612,7 @@ public class MainActivity extends AppCompatActivity {
             else
                 toast(Order.crossed(p) ? "⚠ Saved, but your best bid ≥ best ask (crossed market)" : "Ladder saved");
             // If an order is already live, reflect this edit in the book NOW — especially a DISABLE, which
-            // publishes a tombstone so it's withdrawn in seconds, not after the ~30-min auto-republish.
+            // publishes a tombstone so it's withdrawn in seconds, not after the next auto-republish.
             if (prefs.getBoolean("auto_publish", false)) pushOrderEdit(o);
             editor.dismiss();
         });
@@ -1770,7 +1777,8 @@ public class MainActivity extends AppCompatActivity {
                 + "\nPrice: " + trim(price) + " " + symbol + " per " + ccy()
                 + "\nThis level: up to " + abbrev(maxAmount) + " " + ccy()
                 + (min > 0 ? "\nMin: " + trim(min) + " " + ccy() : "")
-                + "\nSmallest swap: $" + Order.usdText(Order.TAKE_MIN_USD) + " of USDT");
+                + "\nSmallest swap: $" + Order.usdText(Order.TAKE_MIN_USD) + " of USDT"
+                + lastSeenLine(maker));
         info.setTextColor(Design.DIM()); info.setTextSize(13f); info.setTypeface(Design.sans()); info.setLineSpacing(dp(3), 1f); info.setPadding(0, 0, 0, dp(10));
         box.addView(info);
 
@@ -1826,6 +1834,13 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    /** The take dialog's freshness line, as of the last book scan: the maker's coin age in blocks × 50 s, truncated. */
+    private static String lastSeenLine(Order maker) {
+        long min = maker.seenMinutesAgo();
+        if (min < 0) return "";
+        return min == 0 ? "\nMaker last seen under a minute ago" : "\nMaker last seen ~" + min + " min ago";
+    }
+
     /** The take minimum said up front (the engine refuses the same swap anyway): null when {@code usdt} is at least $1. */
     private static String smallTake(String usdt) {
         String why = Order.takeTooSmall(Order.usdWorth(usdt));
@@ -1874,11 +1889,26 @@ public class MainActivity extends AppCompatActivity {
         // effectiveBids/Asks return empty and makerLive() is false; locking against it would strand the leg until
         // the ~2h HTLC refund. (A maker that stays live but reprices or drains is caught by its own responder
         // decline + refund, not here.) Chokepoint for BOTH the single-swap path and every sweep leg.
-        if (!SwapOrderBook.makerLive(orderBook.get(maker.signerPk), symbol, sellMinima)) {
-            scanOrderBook();   // pull the fresh book (async) so the UI drops the withdrawn maker
-            legCb.err("that market was just withdrawn — refreshing the book, try again in a moment");
-            return;
-        }
+        // Since 0.2.51 the same guard also refuses a maker whose newest order has aged past its keep-alive window at the
+        // chain tip read HERE (not the tip the book was shown at): a maker gone quiet between display and Start.
+        final MinimaHtlc chain = this.minima;   // the field — the String parameter `minima` shadows it here
+        if (chain == null) { legCb.err("not connected to the node — nothing was locked"); return; }
+        chain.currentBlock(new MinimaHtlc.BlockCb() {
+            @Override public void ok(int tip) {
+                if (tip <= 0) { legCb.err("could not read the chain tip — nothing was locked, try again"); return; }
+                if (!SwapOrderBook.makerLive(orderBook.get(maker.signerPk), symbol, sellMinima, tip)) {
+                    scanOrderBook();   // pull the fresh book (async) so the UI drops the withdrawn / aged-out maker
+                    legCb.err("that market was just withdrawn — refreshing the book, try again in a moment");
+                    return;
+                }
+                startLiveLeg(maker, symbol, sellMinima, minima, usdt, legCb);
+            }
+            @Override public void err(String m) { legCb.err("could not read the chain tip — nothing was locked, try again: " + m); }
+        });
+    }
+
+    /** {@link #startLeg} once the maker has passed the take-time guard. */
+    private void startLiveLeg(Order maker, String symbol, boolean sellMinima, String minima, String usdt, SwapEngine.StartCb legCb) {
         if (sellMinima) {
             // give mxUSDT (minima), receive USDT (usdt) → mxUSDT→ERC20
             engine.startMinimaToErc20(maker, minima, symbol, usdt, legCb);
@@ -4625,15 +4655,15 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
-    /** Keep my OTC availability live (it ages out of the board after ~1h) — republish on the same cadence as
-     *  the order. Runs off {@code otc_last_publish_ok} (stamped only on a confirmed publish inside
+    /** Keep my OTC availability live (it ages out of the board after ~1h) — republish every OTC_REPUBLISH_INTERVAL_MS (30 min,
+     *  the cadence the order used before 0.2.51). Runs off {@code otc_last_publish_ok} (stamped only on a confirmed publish inside
      *  publishOtcOffer) so a failed attempt retries on the next 90s tick instead of waiting 30 min. */
     private void maybeRepublishOtc() {
         if (IdentityWatch.halted()) return;
         if (Handover.active()) return;
         if (identity == null || myMinimaPk == null || !wallet.ready()) return;
         if (!prefs.getBoolean("otc_auto", false)) return;
-        if (System.currentTimeMillis() - prefs.getLong("otc_last_publish_ok", 0) < REPUBLISH_INTERVAL_MS) return;
+        if (System.currentTimeMillis() - prefs.getLong("otc_last_publish_ok", 0) < OTC_REPUBLISH_INTERVAL_MS) return;
         publishOtcOffer(otcNumber(prefs.getString("otc_sell_size", "0"), 0), otcNumber(prefs.getString("otc_buy_size", "0"), 0));
     }
 

@@ -77,6 +77,39 @@ public final class Order {
         return dropped + (dropped == 1 ? " level" : " levels") + " under $" + usdText(MAKE_FLOOR_USD) + (dropped == 1 ? " is" : " are") + " not published.";
     }
 
+    /** The stale-maker rule (owner, 30 Nov 2026: "fix the stale maker problem" — a maker gone at block 2447118 was taken at
+     *  2447190, 72 blocks later, and the taker's lock sat until its refund). A maker promises in its signed order how often
+     *  it re-publishes: {@code ka}, in seconds. This app promises, and keeps, {@link #KEEPALIVE_SECS}. A taker counts an
+     *  order live only while the coin carrying it is at most {@link #liveWindowBlocks} blocks old at the scan's chain tip:
+     *  ceil(ka / block time) + {@link #FRESH_GRACE_BLOCKS}. No {@code ka}, or one outside {@link #KEEPALIVE_MIN_SECS}..
+     *  {@link #KEEPALIVE_MAX_SECS}, is the legacy 30-min cadence: 900 s → 24 blocks, legacy 1800 s → 42 blocks.
+     *  Freshness is judged in blocks, never by the maker's {@code ts} (device clocks drift; blocks do not). */
+    public static final int KEEPALIVE_SECS = 900;
+    public static final int LEGACY_KEEPALIVE_SECS = 1800;
+    public static final int KEEPALIVE_MIN_SECS = 300, KEEPALIVE_MAX_SECS = 1800;
+    public static final int FRESH_GRACE_BLOCKS = 6;
+    /** A maker re-publishes this much BEFORE its promise runs out (every 600 s against ka 900), so a healthy maker's
+     *  newest coin is normally ~12 blocks old against its 24-block window and never blinks out between publishes. */
+    public static final int REPUBLISH_EARLY_SECS = 300;
+
+    /** The window, in blocks, in which an order promising {@code ka} seconds is live. */
+    public static int liveWindowBlocks(int ka) {
+        int secs = ka >= KEEPALIVE_MIN_SECS && ka <= KEEPALIVE_MAX_SECS ? ka : LEGACY_KEEPALIVE_SECS;
+        int block = MinimaHtlc.MINIMA_BLOCK_TIME;
+        return (secs + block - 1) / block + FRESH_GRACE_BLOCKS;
+    }
+
+    /** {@code ka} on the wire: the maker's re-publish promise in seconds; 0 = absent (every maker before 0.2.51). */
+    public int keepAliveSecs;
+    /** Receive side, not signed: the block of the coin that carried this order (-1 = undated, never live) and the chain
+     *  tip the book scan read it at (-1 = not from a scan). Set by {@code SwapOrderBook} only. */
+    public long createdBlock = -1, scanTip = -1;
+    /** Whole minutes between the order's coin and the scan's tip (blocks × block time, truncated); -1 if undated. */
+    public long seenMinutesAgo() {
+        if (createdBlock < 0 || scanTip < 0) return -1;
+        return Math.max(0, scanTip - createdBlock) * MinimaHtlc.MINIMA_BLOCK_TIME / 60;
+    }
+
     /** Levels {@link #dropUnderFloor()} has removed from THIS order object (not serialized; the maker screen reads it). */
     public int floorDropped;
 
@@ -353,6 +386,7 @@ public final class Order {
         o.put("eth", ethAddress);
         o.put("cid", commsPublicId);
         o.put("ts", ts);
+        if (keepAliveSecs > 0) o.put("ka", keepAliveSecs);   // after ts — the MDS engine writes it in the same place
         JSONObject bal = new JSONObject().put("u", usdtAvail);
         if (asksNeedHtlc13) bal.put("m", 0).put("m13", minimaAvail); else bal.put("m", minimaAvail);
         o.put("bal", bal);
@@ -380,6 +414,7 @@ public final class Order {
         if (!r.ethAddress.isEmpty() && !MinimaHtlc.isHex(r.ethAddress)) r.ethAddress = "";
         r.commsPublicId = o.optString("cid", "");
         r.ts = o.optLong("ts", 0);
+        r.keepAliveSecs = o.optInt("ka", 0);   // anything absent, non-numeric or out of range is judged as legacy
         JSONObject bal = o.optJSONObject("bal");
         if (bal != null) {
             r.asksNeedHtlc13 = bal.has("m13");

@@ -20,7 +20,10 @@ import androidx.core.content.ContextCompat;
  */
 public class HeartbeatReceiver extends BroadcastReceiver {
 
-    private static final long INTERVAL_MS = 15 * 60_000;
+    /** = the signed keep-alive promise (Order.KEEPALIVE_SECS, 15 min): under Doze this alarm is the only thing that
+     *  runs the maker's re-publish, so it must fire at least that often (MainActivity.REPUBLISH_INTERVAL_MS is due 5 min
+     *  sooner, so each heartbeat finds it due even after a 3-min publish). */
+    static final long INTERVAL_MS = com.eurobuddha.atomix.swap.Order.KEEPALIVE_SECS * 1000L;
     private static final int REQUEST_CODE = 12;   // fixed + FLAG_UPDATE_CURRENT → rescheduling is idempotent
 
     @Override public void onReceive(Context ctx, Intent intent) {

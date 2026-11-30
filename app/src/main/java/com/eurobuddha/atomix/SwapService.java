@@ -387,10 +387,11 @@ public class SwapService extends Service {
         return SwapTake.pending(prefs.getString(SwapTake.P_PENDING, ""), TradingContext.active());
     }
 
-    /** Keep a published order live + its size current while the app is closed (~30 min, fresh sendable) —
+    /** Keep a published order live + its size current while the app is closed (MainActivity.REPUBLISH_INTERVAL_MS, inside
+     *  the signed Order.KEEPALIVE_SECS promise; fresh sendable) —
      *  or NOW when the pegged oracle price moved past the reprice threshold / the feed just recovered.
      *  The interval runs off {@code last_publish_ok} which is stamped ONLY on a confirmed publish, so a
-     *  FAILED attempt is retried on the next 90s tick instead of silently suppressed for 30 min — and the
+     *  FAILED attempt is retried on the next 90s tick instead of silently suppressed for an interval — and the
      *  moment pairing returns after an outage the stale stamp forces an immediate reinstatement. */
     private void maybeAutoRepublish() {
         if (IdentityWatch.halted()) { SwapLog.skip("bgpub", "HALTED: app keys do not match the node"); return; }
@@ -400,7 +401,8 @@ public class SwapService extends Service {
         long okStamp = prefs.getLong("last_publish_ok", 0);
         boolean reprice = PriceOracle.shouldReprice(prefs, okStamp);
         // Belt throttle: while publishes "succeed" but never land on-chain (vault locked → pending),
-        // hourly instead of every 30 min — keep trying, don't flood the node's pending list.
+        // hourly instead of every interval — keep trying, don't flood the node's pending list. The hour breaks the
+        // keep-alive promise on purpose: a maker whose publishes do not land drops out of takers' books.
         long interval = orderMisses >= 2 ? 60 * 60_000 : MainActivity.REPUBLISH_INTERVAL_MS;
         if (!reprice && System.currentTimeMillis() - okStamp < interval) return;
         Order o = loadOrder();
@@ -465,7 +467,7 @@ public class SwapService extends Service {
         if (identity == null || myMinimaPk == null || !wallet.ready()) return;
         if (!prefs.getBoolean("otc_auto", false)) return;
         long okStamp = prefs.getLong("otc_last_publish_ok", 0);
-        long interval = otcMisses >= 2 ? 60 * 60_000 : MainActivity.REPUBLISH_INTERVAL_MS;
+        long interval = otcMisses >= 2 ? 60 * 60_000 : MainActivity.OTC_REPUBLISH_INTERVAL_MS;
         if (System.currentTimeMillis() - okStamp < interval) return;
         if (!PublishGate.tryAcquire(PublishGate.OTC)) return;
         final long gen = PublishGate.gen();
@@ -626,9 +628,11 @@ public class SwapService extends Service {
     private void checkPresence(long coinTs, String stampKey, boolean isOrder) {
         long now = System.currentTimeMillis();
         long stamp = prefs.getLong(stampKey, 0);
-        if (stamp == 0 || now - stamp >= MainActivity.REPUBLISH_INTERVAL_MS) return;   // republish already due
+        long interval = isOrder ? MainActivity.REPUBLISH_INTERVAL_MS : MainActivity.OTC_REPUBLISH_INTERVAL_MS;
+        if (stamp == 0 || now - stamp >= interval) return;   // republish already due
         if (now - stamp < 5 * 60_000) return;   // a just-confirmed publish takes ~1 block to appear — not a miss
-        boolean present = coinTs > 0 && now - coinTs < MainActivity.REPUBLISH_INTERVAL_MS + 10 * 60_000;
+        // (an order of mine aged past its keep-alive window is not in the scanned book at all: coinTs 0, a miss)
+        boolean present = coinTs > 0 && now - coinTs < interval + 10 * 60_000;
         final int missId = isOrder ? MISS_ORDER_ID : MISS_OTC_ID;
         if (present) {
             if (isOrder) orderMisses = 0; else otcMisses = 0;
