@@ -734,6 +734,11 @@ public final class SwapEngine {
         // split is in flight so the user just retries a moment later instead of racing it.
         final EthNet.Token token = net.token(tokenSymbol);
         if (token == null) { result.err("Unknown token " + tokenSymbol); return; }
+        // The seller locks on Minima first and needs Ethereum gas only later, to withdraw the USDT: checked NOW, before
+        // the lock, so a wallet with no ETH is told at once and no coin waits two hours for its refund. From the reading
+        // every poll refreshes (this path must stay synchronous: its reservations are taken on the caller's thread).
+        final String noGas = startGasShortfallSeen(false);
+        if (noGas != null) { submitIo(this::readStartGas); result.err(noGas); return; }   // re-read now: a retry after funding passes
         final long sellMark;
         synchronized (CP_LOCKING) {
             initiatorStarting();   // ages out a "sell" marker whose callback was lost, so it cannot wedge selling
@@ -845,6 +850,8 @@ public final class SwapEngine {
                 submitIo(() -> {
                     try {
                         if (market != com.eurobuddha.atomix.TradingContext.active()) { ui.post(() -> cb.err(OtcController.MARKET_ERROR)); return; }
+                        final String noGas = ethShortForStart(true);
+                        if (noGas != null) { ui.post(() -> cb.err(noGas)); return; }
                         Credentials creds = wallet.creds();
                         EthHtlc eth = new EthHtlc(rpc, creds, net);
                         BigInteger sellRaw = parseUnits(sellTokenAmount, token.decimals);
@@ -1071,6 +1078,51 @@ public final class SwapEngine {
      *  2026-09-20, when a maker sat on 0 ETH through five blocked swaps and the prompt never said where to send.
      *  A null address (wallet not derived yet) falls back to pointing at the Wallet tab rather than printing
      *  "null" — the address is still exactly one tap away there, never abbreviated. */
+    /** The gas a TAKER must be able to pay before a swap is started. Buying (the taker locks USDT on Ethereum):
+     *  approve + lock; what those two really burn leaves enough of this reserve for the refund too. Selling (the
+     *  taker locks on Minima first): the later USDT withdraw. */
+    static BigInteger startGasLimit(boolean takerLocksOnEthereum) {
+        return takerLocksOnEthereum ? EthHtlc.GAS_APPROVE.add(EthHtlc.GAS_LOCK) : EthHtlc.GAS_WITHDRAW;
+    }
+
+    /** null when {@code haveWei} covers {@code needWei}; otherwise what the taker is told INSTEAD of starting. Said
+     *  before anything is locked (owner, 30 Nov 2026: new users with an empty Ethereum wallet still started swaps
+     *  that could only stall); the same full-address wording as the notification, RULE 1. */
+    static String startGasShortfall(BigInteger haveWei, BigInteger needWei, String ethAddress) {
+        if (haveWei == null || needWei == null || haveWei.compareTo(needWei) >= 0) return null;
+        String shortEth = new BigDecimal(needWei.subtract(haveWei)).movePointLeft(18).stripTrailingZeros().toPlainString();
+        return "Not started, nothing was locked. " + gasShortfallMessage(shortEth, ethAddress);
+    }
+
+    /** What the Ethereum wallet held and what one unit of gas cost when last read: {balance wei, wei per gas, read at ms}.
+     *  null until the first read. Refreshed on every poll and after a refused start. */
+    private volatile BigInteger[] startGasSeen;
+    static final long START_GAS_MAX_AGE_MS = 10 * 60_000L;
+
+    /** Blocking (io thread only): read the wallet and the gas price for the pre-start check. A failed read leaves the
+     *  last reading in place; it ages out, and an unreadable wallet never blocks a start. */
+    private void readStartGas() {
+        try {
+            BigInteger rawGp = EthRpc.hexToBig(rpc.callStr("eth_gasPrice", new JSONArray()));
+            if (rawGp.signum() <= 0) rawGp = BigInteger.valueOf(1_000_000_000L);   // mirror EthTx.FALLBACK_GAS_PRICE
+            BigInteger perGas = EthSend.gasReserveWei(rawGp, rpc.baseFeePerGasOrZero(), BigInteger.ONE);
+            startGasSeen = new BigInteger[]{ wallet.ethBalanceWei(rpc), perGas, BigInteger.valueOf(System.currentTimeMillis()) };
+        } catch (Exception e) { /* keep the last reading */ }
+    }
+
+    /** null = start. From the last reading, when there is one and it is fresh; the per-step {@link #ethGasAffordable}
+     *  still guards every broadcast. */
+    private String startGasShortfallSeen(boolean takerLocksOnEthereum) {
+        final BigInteger[] g = startGasSeen;
+        if (g == null || System.currentTimeMillis() - g[2].longValue() > START_GAS_MAX_AGE_MS) return null;
+        String m = startGasShortfall(g[0], g[1].multiply(startGasLimit(takerLocksOnEthereum)), wallet.address());
+        if (m != null) SwapLog.w("start refused: " + m);
+        return m;
+    }
+
+    /** Blocking (io thread only): a fresh read, then the check. */
+    private String ethShortForStart(boolean takerLocksOnEthereum) { readStartGas(); return startGasShortfallSeen(takerLocksOnEthereum); }
+
     static String gasShortfallMessage(String shortEth, String ethAddress) {
         return "This swap needs about " + shortEth + " more ETH for gas. Send ETH on Ethereum to "
                 + (ethAddress == null || ethAddress.isEmpty()
@@ -1096,7 +1148,7 @@ public final class SwapEngine {
                 runMinimaChecks(block);
                 keepWallet();
                 noteTimeouts(block);
-                submitIo(() -> runEthChecks(block));
+                submitIo(() -> { readStartGas(); runEthChecks(block); });
                 // H2: the market-history collector scans the WHOLE shared HTLC address (heavy) on the node's
                 // SINGLE command thread. Run it at most every MARKET_MIN_INTERVAL_MS, and SKIP it entirely while
                 // a claim is pending — so a time-critical claim (racing a counter-leg timelock) is never starved
