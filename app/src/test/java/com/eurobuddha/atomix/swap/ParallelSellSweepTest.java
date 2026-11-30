@@ -47,6 +47,10 @@ public class ParallelSellSweepTest {
     /** What mySpendableCoins answers, read by read (the last one repeats). */
     List<JSONArray> coinReads = new ArrayList<>();
     String unconfirmed = "0";
+    /** When non-empty, what `unconfirmed` reads at each coin read, read by read (the last one repeats): a real node,
+     *  whose posted lock's change is in NO balance while in the mempool, then unconfirmed once mined, then a spendable
+     *  coin at depth 3 (and no longer unconfirmed). */
+    List<String> unconfirmedReads = new ArrayList<>();
     int coinReadCount;
 
     @Before public void setup() {
@@ -88,7 +92,9 @@ public class ParallelSellSweepTest {
         }).when(minima).lockFromCoins(anyList(), any(), any(), any(), any(), any(), any(), any(), anyInt(), any(),
                 any(java.util.function.BooleanSupplier.class), any(MinimaHtlc.PostCb.class));
         doAnswer(i -> {
-            JSONArray r = coinReads.get(Math.min(coinReadCount++, coinReads.size() - 1));
+            JSONArray r = coinReads.get(Math.min(coinReadCount, coinReads.size() - 1));
+            if (!unconfirmedReads.isEmpty()) unconfirmed = unconfirmedReads.get(Math.min(coinReadCount, unconfirmedReads.size() - 1));
+            coinReadCount++;
             ((Consumer<JSONArray>) i.getArgument(0)).accept(r); return null;
         }).when(minima).mySpendableCoins(any(), any());
         doAnswer(i -> { ((Consumer<MinimaHtlc.TokenBalance>) i.getArgument(0)).accept(new MinimaHtlc.TokenBalance(1, "0", "0", unconfirmed)); return null; })
@@ -158,35 +164,124 @@ public class ParallelSellSweepTest {
         assertTrue("a posted lock's coins are spent in the mempool: released", SwapEngine.pinnedForTest().isEmpty());
     }
 
-    /** 30 Nov 2026: one 110.1 coin; part 1 (0.007708, best price) takes it; part 2 (110.092292) needs part 1's change. */
-    @Test public void theThirtiethOfNovemberLocksTheBestPartFirstAndTheOtherWhenItsChangeIsSpendable() throws Exception {
-        coinReads.add(coins("110.1"));
-        coinReadCount = 0;
-        // reads after the first: part 1's change still confirming (none spendable) twice, then spendable
-        JSONArray change = new JSONArray().put(new JSONObject().put("coinid", coin(9)).put("tokenid", TradingContext.MXUSDT.tokenId)
-                .put("amount", "0.0000001").put("tokenamount", "110.092292"));
-        coinReads.add(new JSONArray()); coinReads.add(new JSONArray()); coinReads.add(change);
-        // hold the polls until part 1 has answered: the first postDelayed is captured, not run
+    private static JSONArray changeCoin(int n, String amount) throws Exception {
+        return new JSONArray().put(new JSONObject().put("coinid", coin(n)).put("tokenid", TradingContext.MXUSDT.tokenId)
+                .put("amount", "0.0000001").put("tokenamount", amount));
+    }
+
+    /** A test-held poll queue: each sweep poll is captured, run only when the test says. */
+    private List<Runnable> heldPolls() {
         Handler ui = mock(Handler.class);
         when(ui.post(any())).thenAnswer(i -> { ((Runnable) i.getArgument(0)).run(); return true; });
         List<Runnable> polls = new ArrayList<>();
         when(ui.postDelayed(any(), anyLong())).thenAnswer(i -> { polls.add(i.getArgument(0)); return true; });
         engine = rebuild(ui);
+        return polls;
+    }
+
+    /** 30 Nov 2026: one 110.1 coin; part 1 (0.007708, best price) takes it; part 2 (110.092292) needs part 1's change.
+     *  0.2.54 (review of 0.2.53): the node modelled as it is — part 1's change is in NO balance while its lock sits in the
+     *  mempool, then unconfirmed once mined, then a spendable coin at depth 3. 0.2.53 dropped part 1's change from what
+     *  was still coming the moment part 1 answered, so the first poll found nothing coming and reported part 2 unfundable:
+     *  the 30 Nov incident again. */
+    @Test public void theThirtiethOfNovemberLocksTheBestPartFirstAndTheOtherWhenItsChangeIsSpendable() throws Exception {
+        coinReads.add(coins("110.1"));                                   // read 1: the sweep's first plan
+        coinReads.add(new JSONArray()); coinReads.add(new JSONArray());  // reads 2-3: the lock in the mempool
+        coinReads.add(new JSONArray()); coinReads.add(new JSONArray());  // reads 4-5: mined, depth 1-2
+        coinReads.add(changeCoin(9, "110.092292"));                      // read 6: depth 3, spendable
+        unconfirmedReads.addAll(Arrays.asList("0", "0", "0", "110.092292", "110.092292", "0"));
+        List<Runnable> polls = heldPolls();
         sweep("0.007708", "110.092292");
         assertEquals("only the best-priced part can be funded now", 1, locks.size());
         assertEquals(Collections.singletonList(coin(1)), coinsOf(0));
         assertTrue(lastLines.get(1), lastLines.get(1).contains("waiting for change to become spendable (have 0 MxUSD spendable, need 110.092292 MxUSD)"));
         cbOf(0).ok("0x" + "ee".repeat(32));
-        unconfirmed = "110.092292";
+        polls.remove(0).run();   // the change is in the mempool: in no balance at all
+        assertFalse("part 2 still waits for part 1's change", finished);
+        assertTrue(lastLines.get(1), lastLines.get(1).contains("waiting for change to become spendable"));
         while (!polls.isEmpty() && locks.size() < 2) polls.remove(0).run();
         assertEquals(2, locks.size());
         assertEquals("part 2 locks from part 1's change, once spendable", Collections.singletonList(coin(9)), coinsOf(1));
         assertEquals("110.092292", locks.get(1)[1]);
-        assertEquals("three polls: two still confirming, then spendable", 4, coinReadCount);
+        assertEquals("five polls: two in the mempool, two mined, then spendable", 6, coinReadCount);
         cbOf(1).ok("0x" + "ef".repeat(32));
         assertTrue(finished);
         assertTrue(lastLines.get(0).endsWith(": locked, swap " + hash(1)));
         assertTrue(lastLines.get(1).endsWith(": locked, swap " + hash(2)));
+    }
+
+    /** Review of 0.2.53: three parts on ONE coin. Each hop of change needs mining plus 3 blocks; here each takes 20 polls
+     *  (200 s), two hops 400 s against a 300-s wait. Every lock restarts the wait of the parts still waiting. */
+    @Test public void threePartsOnOneCoinEachLockRestartsTheWait() throws Exception {
+        coinReads.add(coins("30"));
+        for (int k = 0; k < 20; k++) coinReads.add(new JSONArray());
+        coinReads.add(changeCoin(8, "20"));
+        for (int k = 0; k < 20; k++) coinReads.add(new JSONArray());
+        coinReads.add(changeCoin(9, "10"));
+        List<Runnable> polls = heldPolls();
+        sweep("10", "10", "10");
+        cbOf(0).ok("0x" + "ee".repeat(32));
+        int answered = 1;
+        while (!polls.isEmpty() && !finished) {
+            polls.remove(0).run();
+            while (answered < locks.size()) cbOf(answered++).ok("0x" + "ee".repeat(32));
+        }
+        assertEquals("part 3 locks from part 2's change", 3, locks.size());
+        assertEquals(Collections.singletonList(coin(8)), coinsOf(1));
+        assertEquals(Collections.singletonList(coin(9)), coinsOf(2));
+        assertTrue(finished);
+        for (String l : lastLines) assertTrue(l, l.contains(": locked, swap "));
+    }
+
+    /** The restarted wait is bounded: a part that never becomes fundable is still not sent once a whole wait passes with
+     *  no lock — the restart happens only when a part locks (or may have), and each part answers once. */
+    @Test public void aWaitRestartedByALockStillEnds() throws Exception {
+        coinReads.add(coins("30")); coinReads.add(new JSONArray());   // then spent in the mempool: never offered again
+        List<Runnable> polls = heldPolls();
+        sweep("10", "10");
+        int waitPolls = (int) (SwapEngine.SENDABLE_WAIT_MS / SwapEngine.SENDABLE_POLL_MS);
+        for (int k = 0; k < waitPolls - 2; k++) polls.remove(0).run();
+        assertFalse(finished);
+        cbOf(0).ok("0x" + "ee".repeat(32));   // late answer: the wait starts over
+        for (int k = 0; k < waitPolls - 2; k++) { assertFalse("still inside the restarted wait", finished); polls.remove(0).run(); }
+        assertFalse("still inside the restarted wait", finished);
+        while (!polls.isEmpty() && !finished) polls.remove(0).run();
+        assertTrue(finished);
+        assertTrue(lastLines.get(1), lastLines.get(1).contains("not sent: its change did not become spendable in time"));
+        assertEquals("the first plan, then two waits' worth of polls", 1 + (waitPolls - 2) + waitPolls + 1, coinReadCount);
+    }
+
+    /** A lock that MAY have gone out restarts the wait too (its change may come), and keeps its change counted. */
+    @Test public void aLockThatMayHaveGoneOutRestartsTheWait() throws Exception {
+        coinReads.add(coins("30")); coinReads.add(new JSONArray());
+        List<Runnable> polls = heldPolls();
+        sweep("10", "10");
+        int waitPolls = (int) (SwapEngine.SENDABLE_WAIT_MS / SwapEngine.SENDABLE_POLL_MS);
+        for (int k = 0; k < waitPolls - 2; k++) polls.remove(0).run();
+        cbOf(0).err("POSTED:" + NodeApi.ERR_WRITE_UNCERTAIN);
+        for (int k = 0; k < waitPolls - 2; k++) { assertFalse("still waiting: part 1's change may be coming", finished); polls.remove(0).run(); }
+        assertFalse("still waiting: part 1's change may be coming", finished);
+        assertTrue(lastLines.get(1), lastLines.get(1).contains("waiting for change"));
+    }
+
+    /** Review of 0.2.53: a part the Trading Account could not post in one transaction (more than SELL_PART_MAX_COINS
+     *  coins) is not sent at once, saying why, instead of being handed coins the wallet refuses at the lock. */
+    @Test public void aPartNeedingMoreCoinsThanOneTransactionCarriesIsNotSentWithTheReason() throws Exception {
+        coinReads.add(coins("1", "1", "1", "1", "1", "1", "1", "1"));
+        sweep("7.5");
+        assertEquals("nothing was locked", 0, locks.size());
+        assertTrue(finished);
+        assertEquals("Part 1 of 1 (7.5 MxUSD): not sent: it needs more than 6 of the wallet's coins, more than one Trading Account"
+                + " transaction can carry — consolidate first, the wallet screen's CONSOLIDATE (have 8 MxUSD spendable in 8 coins,"
+                + " need 7.5 MxUSD)", lastLines.get(0));
+        assertEquals(6, SwapEngine.SELL_PART_MAX_COINS);
+        assertEquals(com.eurobuddha.account.VirtualWallet.MAX_CONSOLIDATE_INPUTS, SwapEngine.SELL_PART_MAX_COINS);
+        // six coins do carry it
+        locks.clear(); coinReads.clear(); coinReadCount = 0;
+        coinReads.add(coins("1", "1", "1", "1", "1", "1", "1", "1"));
+        sweep("6");
+        assertEquals(1, locks.size());
+        assertEquals(6, coinsOf(0).size());
     }
 
     private SwapEngine rebuild(Handler ui) {
@@ -223,6 +318,10 @@ public class ParallelSellSweepTest {
         cbOf(0).err("POSTED:" + NodeApi.ERR_WRITE_UNCERTAIN);
         cbOf(1).ok("0x02");
         assertTrue(finished);
+        // 0.2.54: the internal tag never reaches the person; the line says the lock MAY have gone out and the card stays
+        assertEquals("Part 1 of 2 (5 MxUSD): MAY have locked (" + NodeApi.ERR_WRITE_UNCERTAIN + "): its swap card stays open"
+                + " until the lock is found or refunded", lastLines.get(0));
+        assertFalse(lastLines.get(0).contains("POSTED:"));
         assertEquals(SwapDb.ST_STARTED, rows.get((String) locks.get(0)[3]).status);
         assertEquals("held until the timeout: never re-used while the lock may have landed", Collections.singleton(coin(1)), SwapEngine.pinnedForTest());
         String[] err = {null};
@@ -309,7 +408,7 @@ public class ParallelSellSweepTest {
     // ------------------------------------------------------------------------------------------------ the plan itself
 
     /** Randomised, property-style: whatever the coins and parts, no coin funds two parts, every funded part is covered by
-     *  coins that exist, at most MAX_LOCK_COINS each, and the parts keep their order. */
+     *  coins that exist, at most SELL_PART_MAX_COINS each, and the parts keep their order. */
     @Test public void noCoinIsEverAssignedToTwoParts() {
         Random r = new Random(30_11_2026L);
         for (int run = 0; run < 3000; run++) {
@@ -326,7 +425,7 @@ public class ParallelSellSweepTest {
                 List<String> pick = plan.get(k);
                 if (pick == null) continue;
                 assertTrue(parts.get(k).signum() > 0);
-                assertTrue(pick.size() <= SwapEngine.MAX_LOCK_COINS);
+                assertTrue(pick.size() <= SwapEngine.SELL_PART_MAX_COINS);
                 BigDecimal sum = BigDecimal.ZERO;
                 for (String c : pick) { assertTrue("coin given twice: " + c, seen.add(c)); assertTrue(coins.containsKey(c)); sum = sum.add(coins.get(c)); }
                 assertTrue("covers its part", sum.compareTo(parts.get(k)) >= 0);
@@ -341,7 +440,7 @@ public class ParallelSellSweepTest {
                     for (Map.Entry<String, BigDecimal> c : coins.entrySet()) if (!before.contains(c.getKey())) sorted.add(c.getValue());
                     sorted.sort(Collections.reverseOrder());
                     BigDecimal best = BigDecimal.ZERO;
-                    for (int j = 0; j < Math.min(sorted.size(), SwapEngine.MAX_LOCK_COINS); j++) best = best.add(sorted.get(j));
+                    for (int j = 0; j < Math.min(sorted.size(), SwapEngine.SELL_PART_MAX_COINS); j++) best = best.add(sorted.get(j));
                     assertTrue("unfunded only when the coins left cannot cover it", best.compareTo(parts.get(k)) < 0);
                 }
                 if (plan.get(k) != null) before.addAll(plan.get(k));

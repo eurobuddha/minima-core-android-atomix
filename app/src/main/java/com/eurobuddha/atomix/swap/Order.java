@@ -82,21 +82,28 @@ public final class Order {
      *  it re-publishes: {@code ka}, in seconds. This app promises, and keeps, {@link #KEEPALIVE_SECS}. A taker counts an
      *  order live only while the coin carrying it is at most {@link #liveWindowBlocks} blocks old at the scan's chain tip:
      *  ceil(ka / block time) + {@link #FRESH_GRACE_BLOCKS}. No {@code ka}, or one outside {@link #KEEPALIVE_MIN_SECS}..
-     *  {@link #KEEPALIVE_MAX_SECS}, is the legacy 30-min cadence: 900 s → 24 blocks, legacy 1800 s → 42 blocks.
+     *  {@link #KEEPALIVE_MAX_SECS}, is the legacy 30-min cadence with its own grace, {@link #LEGACY_FRESH_GRACE_BLOCKS}:
+     *  900 s → 24 blocks, a valid ka of 1800 s → 42 blocks, legacy → 60 blocks.
      *  Freshness is judged in blocks, never by the maker's {@code ts} (device clocks drift; blocks do not). */
     public static final int KEEPALIVE_SECS = 900;
     public static final int LEGACY_KEEPALIVE_SECS = 1800;
     public static final int KEEPALIVE_MIN_SECS = 300, KEEPALIVE_MAX_SECS = 1800;
     public static final int FRESH_GRACE_BLOCKS = 6;
+    /** 0.2.54 (review of 0.2.53): a maker with no {@code ka} promised nothing exact — a dozing legacy Android maker was
+     *  measured re-publishing about every 45 min (~54 blocks), past the 42 blocks one shared grace of 6 gave it, so it
+     *  blinked out of every book between publishes. 24 blocks of grace make its window 60 blocks (50 min), still inside
+     *  {@link SwapOrderBook#SCAN_DEPTH} (72). The MDS twin carries the same number (lib/order.js LEGACY_FRESH_GRACE_BLOCKS). */
+    public static final int LEGACY_FRESH_GRACE_BLOCKS = 24;
     /** A maker re-publishes this much BEFORE its promise runs out (every 600 s against ka 900), so a healthy maker's
      *  newest coin is normally ~12 blocks old against its 24-block window and never blinks out between publishes. */
     public static final int REPUBLISH_EARLY_SECS = 300;
 
     /** The window, in blocks, in which an order promising {@code ka} seconds is live. */
     public static int liveWindowBlocks(int ka) {
-        int secs = ka >= KEEPALIVE_MIN_SECS && ka <= KEEPALIVE_MAX_SECS ? ka : LEGACY_KEEPALIVE_SECS;
+        boolean promised = ka >= KEEPALIVE_MIN_SECS && ka <= KEEPALIVE_MAX_SECS;
+        int secs = promised ? ka : LEGACY_KEEPALIVE_SECS;
         int block = MinimaHtlc.MINIMA_BLOCK_TIME;
-        return (secs + block - 1) / block + FRESH_GRACE_BLOCKS;
+        return (secs + block - 1) / block + (promised ? FRESH_GRACE_BLOCKS : LEGACY_FRESH_GRACE_BLOCKS);
     }
 
     /** {@code ka} on the wire: the maker's re-publish promise in seconds; 0 = absent (every maker before 0.2.51). */
@@ -293,7 +300,7 @@ public final class Order {
                     java.math.BigDecimal cost=java.math.BigDecimal.valueOf(level.amount).multiply(java.math.BigDecimal.valueOf(level.price));
                     if(level.amount<pair.min)break;
                     if(cost.compareTo(remaining)>0) {
-                        double affordable=level.price>0?remaining.doubleValue()/level.price:0;
+                        double affordable=affordableBid(remaining,level.price);
                         if(partial&&affordable>0&&affordable>=pair.min){level.amount=affordable;remaining=java.math.BigDecimal.ZERO;keep++;}
                         break;
                     }
@@ -307,6 +314,19 @@ public final class Order {
                 else remaining=java.math.BigDecimal.ZERO;
             }
         }
+    }
+
+    /** 0.2.54 (review of 0.2.53): the coins a bid backed by {@code usdt} can buy at {@code price}, as the double whose
+     *  {@link #usdWorth(double, double)} is EXACTLY {@code usdt} truncated to 6 decimals — never a grain more (it would
+     *  advertise USDT the maker does not have), never a grain less. Dividing in double landed one ulp under usdt/price
+     *  about half the time, so a bid backed by exactly $5 read $4.999999 and the make floor hid it. 0 when unaffordable. */
+    static double affordableBid(java.math.BigDecimal usdt, double price) {
+        if (usdt == null || usdt.signum() <= 0 || !validPos(price)) return 0;
+        java.math.BigDecimal cap = usdt.setScale(6, java.math.RoundingMode.DOWN);
+        double d = usdt.divide(java.math.BigDecimal.valueOf(price), java.math.MathContext.DECIMAL128).doubleValue();
+        for (int k = 0; k < 4 && usdWorth(d, price).compareTo(cap) < 0; k++) d = Math.nextUp(d);   // within an ulp or two of usdt/price
+        for (int k = 0; k < 4 && usdWorth(d, price).compareTo(cap) > 0; k++) d = Math.nextDown(d);
+        return usdWorth(d, price).compareTo(cap) > 0 ? 0 : d;   // never worth more than backs it
     }
 
     /** THE make floor, in one place for both sides of the book: drop every enabled level worth less than

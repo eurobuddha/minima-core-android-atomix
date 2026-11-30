@@ -1366,10 +1366,19 @@ public final class SwapEngine {
     // Each part is its own Minima transaction (a transaction's state is shared by all its outputs, so one cannot carry two
     // HTLCs). Two node-auto-select sends can pick one coin (M3), so parallel parts lock from DISJOINT coins chosen here.
 
+    /** 0.2.54 (review of 0.2.53): the most coins one sweep part may lock from. Every new lock is signed by the Trading
+     *  Account (no new swap starts without one: AtomixAccount.gateNewSwaps), whose posts are capped by SIZE
+     *  (VirtualWallet.MAX_POST_HEX: ~3,000 hex per input proof + ~12,000 per signing key + the transaction). Its own
+     *  consolidation proves 6 inputs at one address always fit; the lock adds only its HTLC state on top, so 6 is the
+     *  count kept — conservative on purpose (a plain send allows 8 with no state). The old cap, 50, let the plan hand a
+     *  part coins the wallet then refused at the lock. Coins spread over several of the account's addresses can still
+     *  exceed the size; the wallet then refuses before signing (nothing signed, the row closed as never locked). */
+    public static final int SELL_PART_MAX_COINS = com.eurobuddha.account.VirtualWallet.MAX_CONSOLIDATE_INPUTS;
+
     /** For each part, in the order given (best price first — never re-ordered), the whole coins that fund it, or null
      *  when the coins not yet used cannot. No coin is ever given to two parts, and an unfunded part takes none. Per part
      *  the wallet's own rule (VirtualWallet.select, from the node's send.selectCoins): the smallest single coin that
-     *  covers it, else the largest coins first, at most {@link #MAX_LOCK_COINS}. Public: a host's own sweep plans with it. */
+     *  covers it, else the largest coins first, at most {@link #SELL_PART_MAX_COINS}. Public: a host's own sweep plans with it. */
     public static java.util.List<java.util.List<String>> planSellFunding(java.util.LinkedHashMap<String, BigDecimal> coins,
                                                                        java.util.List<BigDecimal> parts) {
         java.util.Set<String> used = new HashSet<>();
@@ -1389,7 +1398,7 @@ public final class SwapEngine {
                     java.util.List<String> acc = new java.util.ArrayList<>();
                     BigDecimal sum = BigDecimal.ZERO;
                     for (String k : free) {
-                        if (acc.size() >= MAX_LOCK_COINS || sum.compareTo(need) >= 0) break;
+                        if (acc.size() >= SELL_PART_MAX_COINS || sum.compareTo(need) >= 0) break;
                         acc.add(k); sum = sum.add(coins.get(k));
                     }
                     if (sum.compareTo(need) >= 0) pick = acc;
@@ -1424,7 +1433,12 @@ public final class SwapEngine {
      *  waiting on any other. A part the free coins cannot fund WAITS — re-planned every {@link #SENDABLE_POLL_MS} for
      *  {@link #SENDABLE_WAIT_MS} — for change (its own coins, or a part's change once spendable), unless even the
      *  wallet's unconfirmed funds plus the change still to come cannot cover it, when it is not sent at once. A failure,
-     *  refusal or wait of one part never stops or delays another. The host's sweep driver calls this. */
+     *  refusal or wait of one part never stops or delays another. The host's sweep driver calls this.
+     *  0.2.54 (review of 0.2.53): the change of a part that locked (or MAY have) stays counted as still to come for the
+     *  whole wait — a posted lock's change is in no balance until its block, so dropping it when the part answered
+     *  reported the 30 Nov sweep's part 2 unfundable ten seconds later; and every lock, or lock that may have gone out,
+     *  restarts the wait for the parts still waiting (each hop of change needs mining plus 3 blocks; bounded, as each
+     *  part answers once). */
     public void sellSweep(java.util.List<SellPart> parts, SellSweepHost host) {
         if (parts == null || parts.isEmpty()) { host.report(Collections.emptyList(), true); return; }
         new SellSweep(parts, host).step();
@@ -1437,7 +1451,8 @@ public final class SwapEngine {
         final String label = com.eurobuddha.atomix.TradingContext.shown(com.eurobuddha.atomix.TradingContext.active().coinLabel);
         final int[] state; final String[] line; final BigDecimal[] change;
         final java.util.Set<String> assigned = new HashSet<>();   // coins handed to a part still starting
-        int retriesLeft = (int) (SENDABLE_WAIT_MS / SENDABLE_POLL_MS);
+        final int waitPolls = (int) (SENDABLE_WAIT_MS / SENDABLE_POLL_MS);
+        int retriesLeft = waitPolls;
 
         SellSweep(java.util.List<SellPart> parts, SellSweepHost host) {
             this.parts = new java.util.ArrayList<>(parts); this.host = host;
@@ -1454,7 +1469,12 @@ public final class SwapEngine {
             host.report(out, finished);
         }
 
+        /** A part that sent nothing: final, and no change of it is coming. */
         private void finish(int i, String why) { state[i] = DONE; line[i] = why; change[i] = BigDecimal.ZERO; }
+
+        /** A part whose lock went out (or may have): final, its change still counted as coming, and every waiting part
+         *  gets a fresh wait — that change needs mining plus 3 blocks before it can fund one. */
+        private void sent(int i, String why) { state[i] = DONE; line[i] = why; retriesLeft = waitPolls; }
 
         void step() {
             minima.mySpendableCoins(coins -> minima.tokenBalance(b -> plan(coins, b.unconfirmed), e -> plan(coins, "0")),
@@ -1512,12 +1532,25 @@ public final class SwapEngine {
                 final String totalText = total.toPlainString();
                 starts.add(() -> startPart(i, coinsForPart, totalText));
             }
-            for (int i = 0; i < state.length; i++) if (state[i] == LOCKING) incoming = incoming.add(change[i]);
+            // change still to come: of every part locking, locked or that may have locked (a failure zeroed its own)
+            for (BigDecimal c : change) incoming = incoming.add(c);
+            // the most one part can still be given: the largest SELL_PART_MAX_COINS coins no funded part took
+            java.util.Set<String> taken = new HashSet<>();
+            for (java.util.List<String> pick : funded) if (pick != null) taken.addAll(pick);
+            java.util.List<BigDecimal> rest = new java.util.ArrayList<>();
+            for (Map.Entry<String, BigDecimal> c : free.entrySet()) if (!taken.contains(c.getKey())) rest.add(c.getValue());
+            rest.sort(Collections.reverseOrder());
+            BigDecimal widest = BigDecimal.ZERO;
+            for (int k = 0; k < Math.min(rest.size(), SELL_PART_MAX_COINS); k++) widest = widest.add(rest.get(k));
             for (int k = 0; k < open.size(); k++) {
                 if (funded.get(k) != null) continue;
                 int i = open.get(k);
                 String figures = "have " + leftover.stripTrailingZeros().toPlainString() + " " + label + " spendable, need " + parts.get(i).sell + " " + label;
-                if (retriesLeft <= 0) finish(i, "not sent: its change did not become spendable in time (" + figures + ")");
+                if (leftover.compareTo(needs.get(k)) >= 0 && widest.compareTo(needs.get(k)) < 0)
+                    finish(i, "not sent: it needs more than " + SELL_PART_MAX_COINS + " of the wallet's coins, more than one Trading Account"
+                            + " transaction can carry — consolidate first, the wallet screen's CONSOLIDATE (have " + leftover.stripTrailingZeros().toPlainString()
+                            + " " + label + " spendable in " + rest.size() + " coins, need " + parts.get(i).sell + " " + label + ")");
+                else if (retriesLeft <= 0) finish(i, "not sent: its change did not become spendable in time (" + figures + ")");
                 else if (leftover.add(incoming).compareTo(needs.get(k)) < 0)
                     finish(i, "not sent: the wallet cannot fund it (" + figures + ", and only " + incoming.stripTrailingZeros().toPlainString() + " " + label + " is still confirming)");
                 else line[i] = "waiting for change to become spendable (" + figures + ")";
@@ -1533,13 +1566,17 @@ public final class SwapEngine {
                 public void ok(String hash) {
                     if (answered[0]) return; answered[0] = true;
                     assigned.removeAll(coins);   // spent in the mempool now: no coin read offers them again
-                    finish(i, "locked, swap " + hash);
+                    sent(i, "locked, swap " + hash);
                     report();
                 }
                 public void err(String m) {
                     if (answered[0]) return; answered[0] = true;
                     assigned.removeAll(coins);   // the engine keeps them reserved if the lock may have posted
-                    finish(i, "failed: " + m);
+                    // the pinned lock tags every txnpost failure "POSTED:" (it may have gone out); any other error is a
+                    // refusal before anything was posted. The tag is internal: the person reads the node's words.
+                    if (m != null && m.startsWith("POSTED:"))
+                        sent(i, "MAY have locked (" + m.substring("POSTED:".length()) + "): its swap card stays open until the lock is found or refunded");
+                    else finish(i, "failed: " + m);
                     report();
                 }
             });

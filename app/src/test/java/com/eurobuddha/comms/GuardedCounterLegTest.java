@@ -17,6 +17,7 @@ public class GuardedCounterLegTest {
     @After public void after(){SignGate.resetForTest();WriteSafety.resetForTest();}
     static JSONObject reply(String command) throws Exception {
         JSONObject r=new JSONObject().put("txpowid","0x"+"45".repeat(32));
+        if(command.equals("getaddress")) r.put("miniaddress","MxG0FRESHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");   // 0.2.54: the change address, read before txncreate
         if(command.startsWith("txncheck ")) r.put("valid",new JSONObject().put("basic",true).put("mmrproofs",true).put("scripts",1))
                 .put("validamounts",true).put("allsignaturesvalid",true).put("validtransaction",true);
         return new JSONObject().put("status",true).put("response",r);
@@ -43,12 +44,15 @@ public class GuardedCounterLegTest {
             List<SignGate.Release> hold=new ArrayList<>();SignGate.submit(hold::add);
             AtomicBoolean allowed=new AtomicBoolean(true);MinimaHtlc.PostCb cb=mock(MinimaHtlc.PostCb.class);
             lock(htlc(host,TradingContext.MINIMA),allowed,cb);
-            // the only command before the gate is the read-only receiver-address lookup (port 253); nothing is built or signed
+            // the only commands before the gate are read-only: the receiver-address lookup (port 253) and, since 0.2.54,
+            // the wallet's own address for the change; nothing is built or signed
             assertEquals(1,host.commands.size());assertTrue(host.commands.get(0).startsWith("runscript "));
             assertTrue(host.requests.get(0).begin());host.requests.get(0).accept(reply(host.commands.get(0)));
-            assertEquals(1,host.commands.size());
+            assertEquals(2,host.commands.size());assertEquals("getaddress",host.commands.get(1));
+            assertTrue(host.requests.get(1).begin());host.requests.get(1).accept(reply(host.commands.get(1)));
+            assertEquals(2,host.commands.size());
             allowed.set(false);hold.get(0).free();
-            assertTrue(host.commands.subList(1,host.commands.size()).stream().allMatch(c->c.startsWith("txndelete ")));
+            assertTrue(host.commands.subList(2,host.commands.size()).stream().allMatch(c->c.startsWith("txndelete ")));
             verify(cb).err(NodeApi.ERR_COMMAND_CHANGED);verify(cb,never()).ok(anyString());
             List<Boolean> next=new ArrayList<>();SignGate.submit(r->{next.add(true);r.free();});assertEquals(1,next.size());
         }

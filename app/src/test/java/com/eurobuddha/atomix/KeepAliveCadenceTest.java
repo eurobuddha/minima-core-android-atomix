@@ -35,6 +35,11 @@ public class KeepAliveCadenceTest {
         assertTrue(windowSecs >= Order.KEEPALIVE_SECS + (long) Order.FRESH_GRACE_BLOCKS * MinimaHtlc.MINIMA_BLOCK_TIME);
     }
 
+    /** 0.2.54: the publish message names the cadence the order really re-publishes at (10 min), not the 15-min promise. */
+    @Test public void thePublishMessageNamesTheRealCadence() {
+        assertEquals("✓ Order published — auto-refreshes every 10 min", MainActivity.publishedNote());
+    }
+
     @Test public void theOtcBoardKeepsItsThirtyMinuteCadence() {
         assertEquals(30 * 60_000L, MainActivity.OTC_REPUBLISH_INTERVAL_MS);
     }

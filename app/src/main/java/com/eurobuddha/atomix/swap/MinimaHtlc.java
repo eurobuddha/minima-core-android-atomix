@@ -410,7 +410,7 @@ public final class MinimaHtlc {
         if (!isDecimal(amount)) { cb.err("lock: non-decimal amount"); return; }
         if (positive(change) && !isDecimal(change)) { cb.err("lock: non-decimal change"); return; }
         final String lockAmount = amount;
-        receiverAddress(receiverPubkey, receiverAddr -> {
+        receiverAddress(receiverPubkey, receiverAddr -> changeAddress(change, changeAddr -> {
         String id = txnId();
         List<String> seq = new ArrayList<>();
         seq.add("txncreate id:" + id);
@@ -425,7 +425,7 @@ public final class MinimaHtlc {
         seq.add("txnstate id:" + id + " port:7 value:" + otc);
         if (receiverAddr != null) seq.add("txnstate id:" + id + " port:" + RECEIVER_ADDRESS_PORT + " value:" + receiverAddr);
         seq.add("txnoutput id:" + id + " amount:" + lockAmount + " address:" + htlcAddress + " tokenid:" + token + " storestate:true");
-        if (positive(change)) seq.add("txnoutput id:" + id + " amount:" + change + " address:" + myAddress + " tokenid:" + token + " storestate:false");
+        if (changeAddr != null) seq.add("txnoutput id:" + id + " amount:" + change + " address:" + changeAddr + " tokenid:" + token + " storestate:false");
         seq.add("txnsign id:" + id + " publickey:auto");
         addValidation(seq, id);
         // Split the broadcast (txnpost) from the build: a build failure PROVABLY didn't broadcast (caller may
@@ -435,7 +435,17 @@ public final class MinimaHtlc {
                 posted -> cb.ok(txpowOf(posted)),
                 e -> { deleteTxn(id); cb.err(NodeApi.ERR_COMMAND_CHANGED.equals(e) ? e : "POSTED:" + e); }),
             e -> { deleteTxn(id); cb.err(e); });
-        });
+        }, cb::err));
+    }
+
+    /** 0.2.54 (review of 0.2.53): where a pinned lock's change goes — the wallet's OWN address, read now through
+     *  {@link #tradingAddress} (the Trading Account's address 0 when one is open, the node's otherwise), never the
+     *  persisted swap identity {@code myAddress}, which nothing proves this wallet still owns (owner rule: the funds stay
+     *  in the trading wallet). Read BEFORE txncreate; a failed or malformed read is an untagged error — nothing was
+     *  built or posted (the pinned sell path closes the row and frees the coins). {@code ok(null)}: no change. */
+    private void changeAddress(String change, Consumer<String> ok, Consumer<String> err) {
+        if (!positive(change)) { ok.accept(null); return; }
+        tradingAddress(ok, e -> err.accept("the wallet's own address for the change could not be read (" + e + "), so nothing was locked"));
     }
 
     // Measured MxUSD/native row costs with a margin below the observed fatal 270,864-byte parcel.
