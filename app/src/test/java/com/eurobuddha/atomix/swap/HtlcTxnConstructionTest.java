@@ -137,6 +137,36 @@ public class HtlcTxnConstructionTest {
 
     // ---- LOCK ----
 
+    /** 0.2.55: the keeper's split moves the WHOLE sendable balance — to the wallet's own address read now, never the
+     *  persisted identity; a failed read sends nothing. */
+    @Test public void splitSendsToTheWalletsOwnAddressNeverThePersistedIdentity() {
+        commands.clear();
+        final String[] out = {null, null};
+        htlc.splitCoins(4, "100", new MinimaHtlc.PostCb() {
+            @Override public void ok(String id) { out[0] = id; }
+            @Override public void err(String m) { out[1] = m; }
+        });
+        String send = null;
+        for (String c : commands) if (c.startsWith("send ")) send = c;
+        assertNotNull("the split was sent", send);
+        assertTrue(send, send.contains(" address:" + WALLET_ADDR + " "));
+        assertFalse(send, send.contains(MY_ADDR + " "));
+        assertEquals("0xTXPOW", out[0]);
+    }
+
+    @Test public void splitSendsNothingWhenTheWalletsAddressCannotBeRead() {
+        commands.clear();
+        getaddressError = "node busy";
+        final String[] out = {null, null};
+        htlc.splitCoins(4, "100", new MinimaHtlc.PostCb() {
+            @Override public void ok(String id) { out[0] = id; }
+            @Override public void err(String m) { out[1] = m; }
+        });
+        for (String c : commands) assertFalse(c, c.startsWith("send "));
+        assertNotNull(out[1]);
+        assertTrue(out[1], out[1].contains("so nothing was sent"));
+    }
+
     @Test public void lockWritesAllSevenStatePortsAndGrainsAmount() throws Exception {
         htlc.lock("0.15", "150000", TOKEN_ERC20, "0xFEEDFACE", "0xBEEFCAFE",
                 "0xDEADBEEF", 987654, "FALSE", post());

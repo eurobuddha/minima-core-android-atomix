@@ -604,13 +604,18 @@ public final class MinimaHtlc {
      *  CONFIRMED inputs only (coinage:1) — so a multi-tranche ask ladder has enough separately-spendable coins to
      *  lock every leg of a sweep concurrently (native {@code send split:} sends to my own address). */
     public void splitCoins(int count, String totalAmount, PostCb cb) {
-        String send = "send amount:" + totalAmount + " address:" + myAddress
-                + " tokenid:" + activeToken + " split:" + count + " coinage:1 mine:true";
-        // M1: `send split:` signs on the node → route through SignGate (same reason as lock()).
-        runSigned(send, r -> {
-            JSONObject resp = r.optJSONObject("response");
-            cb.ok(resp == null ? "" : resp.optString("txpowid", ""));
-        }, cb::err);
+        // 0.2.55 (review of 0.2.54): to the wallet's OWN address read now (tradingAddress: the Trading Account's address 0
+        // when one is open, the node's otherwise), never the persisted swap identity myAddress — this moves the WHOLE
+        // sendable balance, and nothing proves the wallet still owns a saved address. A failed read sends nothing.
+        tradingAddress(own -> {
+            String send = "send amount:" + totalAmount + " address:" + own
+                    + " tokenid:" + activeToken + " split:" + count + " coinage:1 mine:true";
+            // M1: `send split:` signs on the node → route through SignGate (same reason as lock()).
+            runSigned(send, r -> {
+                JSONObject resp = r.optJSONObject("response");
+                cb.ok(resp == null ? "" : resp.optString("txpowid", ""));
+            }, cb::err);
+        }, e -> cb.err("the wallet's own address could not be read (" + e + "), so nothing was sent"));
     }
 
     /** One manual self-send, signed through the same gate as lock/split. */

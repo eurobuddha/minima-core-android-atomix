@@ -513,6 +513,9 @@ public final class SwapEngine {
 
     /** Maker only (a published order). At most one merge/split in flight; never waits for it. */
     void keepWallet() {
+        // 0.2.55 (review of 0.2.54): never while HALTED. A merge/split moves the whole sendable balance, and a wallet
+        // mismatch means the keys this app holds may not be the wallet's.
+        if (com.eurobuddha.atomix.IdentityWatch.halted()) return;
         if (myOrder == null || System.currentTimeMillis() - keepLastMs < KEEP_GAP_MS) return;
         final com.eurobuddha.atomix.TradingContext market = com.eurobuddha.atomix.TradingContext.active();
         minima.tokenBalance(b -> {
@@ -1313,6 +1316,10 @@ public final class SwapEngine {
     // (the node's MINIMA_CONFIRM_DEPTH; VirtualWallet's `sendable` likewise), so part 1's CHANGE was not spendable yet and
     // the node refused part 2: "send: Insufficient funds.. you only have 95.68826522 require:110.092292".
     public static final long SENDABLE_POLL_MS = 10_000, SENDABLE_WAIT_MS = 5 * 60_000;
+    /** 0.2.55 (review of 0.2.54): the most a sell sweep may spend WAITING for change in total, however many locks
+     *  restart the per-part wait. Both hosts stand settlement (claims, refunds, reveals) down while a sweep runs, so an
+     *  unbounded chain of restarts (5 min per lock) would have paused it for half an hour. */
+    public static final long SELL_SWEEP_MAX_WAIT_MS = 15 * 60_000;
 
     /** null = {@code sendable} covers {@code need}; otherwise the shortfall in exact figures. Compared as BigDecimal; an
      *  unreadable figure never covers. */
@@ -1452,7 +1459,7 @@ public final class SwapEngine {
         final int[] state; final String[] line; final BigDecimal[] change;
         final java.util.Set<String> assigned = new HashSet<>();   // coins handed to a part still starting
         final int waitPolls = (int) (SENDABLE_WAIT_MS / SENDABLE_POLL_MS);
-        int retriesLeft = waitPolls;
+        int retriesLeft = waitPolls, totalLeft = (int) (SELL_SWEEP_MAX_WAIT_MS / SENDABLE_POLL_MS);
 
         SellSweep(java.util.List<SellPart> parts, SellSweepHost host) {
             this.parts = new java.util.ArrayList<>(parts); this.host = host;
@@ -1474,7 +1481,7 @@ public final class SwapEngine {
 
         /** A part whose lock went out (or may have): final, its change still counted as coming, and every waiting part
          *  gets a fresh wait — that change needs mining plus 3 blocks before it can fund one. */
-        private void sent(int i, String why) { state[i] = DONE; line[i] = why; retriesLeft = waitPolls; }
+        private void sent(int i, String why) { state[i] = DONE; line[i] = why; retriesLeft = Math.min(waitPolls, totalLeft); }
 
         void step() {
             minima.mySpendableCoins(coins -> minima.tokenBalance(b -> plan(coins, b.unconfirmed), e -> plan(coins, "0")),
@@ -1587,7 +1594,8 @@ public final class SwapEngine {
             boolean waiting = false;
             for (int s : state) if (s == WAITING) waiting = true;
             if (!waiting) return;
-            retriesLeft--;
+            retriesLeft--; totalLeft--;
+            if (totalLeft <= 0) retriesLeft = 0;   // the whole sweep's waiting limit: the next plan ends every waiting part
             ui.postDelayed(this::step, SENDABLE_POLL_MS);
         }
     }

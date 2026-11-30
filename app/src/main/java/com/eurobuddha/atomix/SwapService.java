@@ -463,7 +463,7 @@ public class SwapService extends Service {
     /** OTC availability parity: the offer ages out of the board (~1h) exactly like the order, but until now
      *  ONLY the foreground Activity republished it — an LP's OTC presence died ~1h after backgrounding. */
     private void maybeRepublishOtc() {
-        if (Handover.active()) return;
+        if (Handover.active() || IdentityWatch.halted()) return;   // 0.2.55: the foreground twin already had the halt check
         if (identity == null || myMinimaPk == null || !wallet.ready()) return;
         if (!prefs.getBoolean("otc_auto", false)) return;
         long okStamp = prefs.getLong("otc_last_publish_ok", 0);

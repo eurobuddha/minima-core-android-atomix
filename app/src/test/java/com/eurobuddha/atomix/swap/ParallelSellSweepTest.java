@@ -251,6 +251,31 @@ public class ParallelSellSweepTest {
         assertEquals("the first plan, then two waits' worth of polls", 1 + (waitPolls - 2) + waitPolls + 1, coinReadCount);
     }
 
+    /** 0.2.55: however many locks restart the per-part wait, the sweep's waiting ends at SELL_SWEEP_MAX_WAIT_MS in total
+     *  (settlement stands down while a sweep runs). Five parts chained on one coin, each change arriving 28 polls after
+     *  its lock: the last part is not sent at the limit instead of getting a fifth five minutes. */
+    @Test public void theWholeSweepsWaitingIsBoundedHoweverManyLocksRestartIt() throws Exception {
+        coinReads.add(coins("50"));
+        for (int part = 0; part < 4; part++) {
+            for (int k = 0; k < 28; k++) coinReads.add(new JSONArray());
+            coinReads.add(changeCoin(8 + part, String.valueOf(40 - 10 * part)));
+        }
+        for (int k = 0; k < 28; k++) coinReads.add(new JSONArray());   // part 5's change would need a fifth wait
+        List<Runnable> polls = heldPolls();
+        sweep("10", "10", "10", "10", "10");
+        cbOf(0).ok("0x" + "ee".repeat(32));
+        int answered = 1;
+        while (!polls.isEmpty() && !finished) {
+            polls.remove(0).run();
+            while (answered < locks.size()) cbOf(answered++).ok("0x" + "ee".repeat(32));
+        }
+        int limit = (int) (SwapEngine.SELL_SWEEP_MAX_WAIT_MS / SwapEngine.SENDABLE_POLL_MS);
+        assertTrue(finished);
+        assertTrue("stopped at the total limit, read " + coinReadCount + " times", coinReadCount <= limit + 2);
+        assertEquals("four parts locked inside the limit", 4, locks.size());
+        assertTrue(lastLines.get(4), lastLines.get(4).contains("not sent: its change did not become spendable in time"));
+    }
+
     /** A lock that MAY have gone out restarts the wait too (its change may come), and keeps its change counted. */
     @Test public void aLockThatMayHaveGoneOutRestartsTheWait() throws Exception {
         coinReads.add(coins("30")); coinReads.add(new JSONArray());
