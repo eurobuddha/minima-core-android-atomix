@@ -652,7 +652,7 @@ public final class SwapEngine {
             final String when = d.blocks ? "block " + d.refundAt : clock(d.refundAt);
             SwapLog.w("maker timeout " + s.hash + " — refund opens " + when);
             ui.post(() -> { notifier.notify("Maker did not respond in time",
-                    "Your " + s.sellAmount + " " + s.sellToken + " refunds automatically after " + when + ", app open or not. Swap " + s.hash);
+                    "Your " + s.sellAmount + " " + com.eurobuddha.atomix.TradingContext.shown(s.sellToken) + " refunds automatically after " + when + ", app open or not. Swap " + s.hash);
                     notifier.onSwapsChanged(); });
         }
     }
@@ -977,7 +977,7 @@ public final class SwapEngine {
         try {
             boolean sell = s.myLegIsMinima;
             boolean secretKnown = db.getSecret(hash) != null;
-            L.add((sell ? "Sell " : "Buy ") + s.sellAmount + " " + s.sellToken + " → " + s.buyAmount + " " + s.buyToken
+            L.add((sell ? "Sell " : "Buy ") + s.sellAmount + " " + com.eurobuddha.atomix.TradingContext.shown(s.sellToken) + " → " + s.buyAmount + " " + com.eurobuddha.atomix.TradingContext.shown(s.buyToken)
                     + "  ·  " + s.status.toLowerCase());
             L.add("Hashlock: " + hash);
             L.add("Minima lookup: " + (scanError == null ? "completed, depth " + REFUND_SCAN_DEPTH + ", minimum coin age 2"
@@ -987,7 +987,7 @@ public final class SwapEngine {
 
             // ---- my leg ----
             if (s.myLegIsMinima) {
-                String myLeg = "• Your " + s.sellAmount + " " + s.sellToken + ": ";
+                String myLeg = "• Your " + s.sellAmount + " " + com.eurobuddha.atomix.TradingContext.shown(s.sellToken) + ": ";
                 if (myMin != null) {
                     int tl = parseInt(MinimaHtlc.stateAt(myMin, 3));
                     L.add(myLeg + "LOCKED — refundable at block " + tl
@@ -1013,7 +1013,7 @@ public final class SwapEngine {
                 }
             } else {
                 boolean stillLocked = eth.canCollect(s.contractId);
-                L.add("• Your " + s.sellAmount + " " + s.sellToken + ": " + (stillLocked ? "LOCKED on Ethereum" : "claimed or refunded"));
+                L.add("• Your " + s.sellAmount + " " + com.eurobuddha.atomix.TradingContext.shown(s.sellToken) + ": " + (stillLocked ? "LOCKED on Ethereum" : "claimed or refunded"));
             }
 
             // ---- counterparty leg ----
@@ -1025,12 +1025,12 @@ public final class SwapEngine {
                 // counter = ERC20 to me — read by deterministic contractId (no eth_getLogs)
                 EthHtlc.Contract gc = eth.getContract(EthHtlc.contractId(hash));
                 if (gc == null) {
-                    L.add("• Counterparty " + s.buyToken + " leg: NOT FOUND yet — the maker hasn't locked it.");
+                    L.add("• Counterparty " + com.eurobuddha.atomix.TradingContext.shown(s.buyToken) + " leg: NOT FOUND yet — the maker hasn't locked it.");
                 } else {
                     boolean open = !gc.withdrawn && !gc.refunded;
                     boolean claimable = open && secretKnown;
-                    L.add("• Counterparty " + s.buyToken + " leg: FOUND " + EthWallet.format(gc.amount, decimalsOf(gc.tokenContract), 6)
-                            + " " + s.buyToken + " — " + ethClaimStatus(gc, secretKnown));
+                    L.add("• Counterparty " + com.eurobuddha.atomix.TradingContext.shown(s.buyToken) + " leg: FOUND " + EthWallet.format(gc.amount, decimalsOf(gc.tokenContract), 6)
+                            + " " + com.eurobuddha.atomix.TradingContext.shown(s.buyToken) + " — " + ethClaimStatus(gc, secretKnown));
                     if (claimable) L.add("The settlement poll can attempt collection, subject to amount/token validation and gas.");
                     else if (open) L.add("Waiting for the counterparty to claim the Minima leg and reveal the secret. Ethereum funds cannot be collected without it.");
                     else if (gc.refunded) L.add(myMin != null
@@ -1040,12 +1040,12 @@ public final class SwapEngine {
             } else {
                 // counter = a Minima-chain coin to me — real on-chain check of the counterparty's lock
                 if (cpMin != null) {
-                    L.add("• Counterparty " + s.buyToken + " leg: FOUND " + MinimaHtlc.coinAmount(cpMin) + " " + s.buyToken + " — "
+                    L.add("• Counterparty " + com.eurobuddha.atomix.TradingContext.shown(s.buyToken) + " leg: FOUND " + MinimaHtlc.coinAmount(cpMin) + " " + com.eurobuddha.atomix.TradingContext.shown(s.buyToken) + " — "
                             + (secretKnown ? "secret known; settlement must validate and confirm the claim" : "waiting for the secret"));
                 } else if (scanError != null) {
-                    L.add("• Counterparty " + s.buyToken + " leg: UNKNOWN — node lookup failed");
+                    L.add("• Counterparty " + com.eurobuddha.atomix.TradingContext.shown(s.buyToken) + " leg: UNKNOWN — node lookup failed");
                 } else {
-                    L.add("• Counterparty " + s.buyToken + " leg: no matching unspent coin returned — may be unposted, younger than 2 confirmations, spent/refunded, or outside available history.");
+                    L.add("• Counterparty " + com.eurobuddha.atomix.TradingContext.shown(s.buyToken) + " leg: no matching unspent coin returned — may be unposted, younger than 2 confirmations, spent/refunded, or outside available history.");
                 }
             }
 
@@ -2102,7 +2102,7 @@ public final class SwapEngine {
         if (cur != null && SwapDb.ST_COMPLETE.equals(cur.status)) return;
         if (!db.haveCollect(hash)) db.logEvent(hash, SwapDb.EV_COLLECT, "ETH", "", "confirmed on-chain");
         db.setSwapStatus(hash, SwapDb.ST_COMPLETE);
-        ui.post(() -> { notifier.notify("Swap complete", "Withdrew your " + s.buyToken); notifier.onSwapsChanged(); });
+        ui.post(() -> { notifier.notify("Swap complete", "Withdrew your " + com.eurobuddha.atomix.TradingContext.shown(s.buyToken)); notifier.onSwapsChanged(); });
     }
 
     /** Finalize a refund once the contract confirms it. Idempotent (single terminal write + notify). */

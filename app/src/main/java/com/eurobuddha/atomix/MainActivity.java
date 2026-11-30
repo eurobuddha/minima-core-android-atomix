@@ -2757,17 +2757,17 @@ public class MainActivity extends AppCompatActivity {
         if (sw != null) {
             // which swap this panel is tracking (disambiguates concurrent swaps)
             TextView which = new TextView(this);
-            which.setText(sw.sellAmount + " " + sw.sellToken + "  →  " + sw.buyAmount + " " + sw.buyToken
+            which.setText(sw.sellAmount + " " + TradingContext.shown(sw.sellToken) + "  →  " + sw.buyAmount + " " + TradingContext.shown(sw.buyToken)
                     + "   ·   " + (sw.role == null ? "" : sw.role.toLowerCase()));
             which.setTextColor(Design.TEXT()); which.setTextSize(13f); which.setTypeface(Design.mono()); which.setPadding(dp(2), dp(2), 0, dp(6));
             box.addView(which);
             if (SwapDb.ST_REFUNDED.equals(sw.status)) {
-                box.addView(stagePill("Timed out — " + sw.sellAmount + " " + sw.sellToken + " refunded", STG_WARN));
+                box.addView(stagePill("Timed out — " + sw.sellAmount + " " + TradingContext.shown(sw.sellToken) + " refunded", STG_WARN));
             } else {
                 int active = stageIndex(sw.status);   // index of the first not-yet-done leg
-                box.addView(stagePill("Locked your " + sw.sellAmount + " " + sw.sellToken, legState(1, active)));
+                box.addView(stagePill("Locked your " + sw.sellAmount + " " + TradingContext.shown(sw.sellToken), legState(1, active)));
                 box.addView(stagePill("Counterparty locks their side", legState(2, active)));
-                box.addView(stagePill("Claim your " + sw.buyAmount + " " + sw.buyToken, legState(3, active)));
+                box.addView(stagePill("Claim your " + sw.buyAmount + " " + TradingContext.shown(sw.buyToken), legState(3, active)));
                 box.addView(stagePill("Swap complete", legState(4, active)));
             }
             TextView detail = new TextView(this);
@@ -3456,7 +3456,7 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL); top.setGravity(Gravity.CENTER_VERTICAL);
         TextView line = new TextView(this);
-        line.setText(s.sellAmount + " " + s.sellToken + "  →  " + s.buyAmount + " " + s.buyToken);
+        line.setText(s.sellAmount + " " + TradingContext.shown(s.sellToken) + "  →  " + s.buyAmount + " " + TradingContext.shown(s.buyToken));
         line.setTextColor(Design.TEXT()); line.setTextSize(14f); line.setTypeface(Design.mono());
         top.addView(line, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         top.addView(Design.pill(this, statusLabel(s), statusBg(s), statusFg(s)));
@@ -3605,7 +3605,7 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL); top.setGravity(Gravity.CENTER_VERTICAL);
         TextView line = new TextView(this);
-        line.setText(s.sellAmount + " " + s.sellToken + "  →  " + s.buyAmount + " " + s.buyToken);
+        line.setText(s.sellAmount + " " + TradingContext.shown(s.sellToken) + "  →  " + s.buyAmount + " " + TradingContext.shown(s.buyToken));
         line.setTextColor(Design.TEXT()); line.setTextSize(14f); line.setTypeface(Design.mono());
         top.addView(line, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         top.addView(Design.pill(this, statusLabel(s), statusBg(s), statusFg(s)));
@@ -3718,16 +3718,16 @@ public class MainActivity extends AppCompatActivity {
         boolean initiator = "INITIATOR".equals(s.role);
         switch (s.status) {
             case SwapDb.ST_STARTED:
-                return "Locked your " + s.sellAmount + " " + s.sellToken + " — waiting for the counterparty to lock their side.";
+                return "Locked your " + s.sellAmount + " " + TradingContext.shown(s.sellToken) + " — waiting for the counterparty to lock their side.";
             case SwapDb.ST_LOCKED:
                 return initiator ? "Counterparty locked — claiming your funds next."
                         : "You locked your side — waiting for the counterparty to reveal the secret.";
             case SwapDb.ST_CLAIMING:
-                return "Counterparty locked — claiming your " + s.buyAmount + " " + s.buyToken + " now.";
+                return "Counterparty locked — claiming your " + s.buyAmount + " " + TradingContext.shown(s.buyToken) + " now.";
             case SwapDb.ST_COMPLETE:
-                return "Done — received " + s.buyAmount + " " + s.buyToken + ".";
+                return "Done — received " + s.buyAmount + " " + TradingContext.shown(s.buyToken) + ".";
             case SwapDb.ST_REFUNDED:
-                return "Timed out — your " + s.sellAmount + " " + s.sellToken + " was refunded.";
+                return "Timed out — your " + s.sellAmount + " " + TradingContext.shown(s.sellToken) + " was refunded.";
             default:
                 return "";
         }

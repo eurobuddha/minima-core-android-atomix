@@ -81,4 +81,14 @@ public class GasPromptTest {
         assertNull(SwapEngine.faucetError("Faucet is recharging. Try again in 412 seconds."));
         assertEquals("Node communication failed. Try again later.", SwapEngine.faucetError("Node communication failed. Try again later."));
     }
+
+    // ---- 0.2.49: the Minima token is shown as MxUSD, also on rows stored before the rename (owner, 30 Nov 2026) ----
+    @Test public void aStoredLegLabelIsShownAsMxUsdAndEthereumUsdtIsLeftAlone() {
+        assertEquals("MxUSD", com.eurobuddha.atomix.TradingContext.shown("mxUSDT"));
+        assertEquals("MxUSD", com.eurobuddha.atomix.TradingContext.shown("mxUSD"));
+        assertEquals("MxUSD", com.eurobuddha.atomix.TradingContext.shown("MxUSD"));
+        assertEquals("MINIMA", com.eurobuddha.atomix.TradingContext.shown("MINIMA"));
+        assertEquals("USDT", com.eurobuddha.atomix.TradingContext.shown("USDT"));   // the real ERC-20 on the Ethereum leg
+        assertEquals("", com.eurobuddha.atomix.TradingContext.shown(null));
+    }
 }
