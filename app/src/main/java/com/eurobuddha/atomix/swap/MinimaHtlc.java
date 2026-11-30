@@ -541,6 +541,16 @@ public final class MinimaHtlc {
         guardedCoinRead(token, "coins relevant:true sendable:true tokenid:" + token + " coinage:1 checkmempool:true", ok, err);
     }
 
+    /** 0.2.53: the coins a sell sweep may pin — active token, spendable, not in the mempool, at least
+     *  {@link #CONFIRM_DEPTH} deep (the depth the wallet itself spends at). Same preflight and channel as
+     *  {@link #myFreeCoins}. */
+    public void mySpendableCoins(Consumer<org.json.JSONArray> ok, Consumer<String> err) {
+        String token = activeToken;
+        guardedCoinRead(token, "coins relevant:true sendable:true tokenid:" + token + " coinage:" + CONFIRM_DEPTH + " checkmempool:true", ok, err);
+    }
+    /** The node's GlobalParams.MINIMA_CONFIRM_DEPTH; the Trading Account's `send` and `balance` use the same 3. */
+    public static final int CONFIRM_DEPTH = 3;
+
     /** Diagnostic wallet read uses the same preflight and compact state representation. */
     public void myRelevantCoins(Consumer<org.json.JSONArray> ok, Consumer<String> err) {
         String token = activeToken;
