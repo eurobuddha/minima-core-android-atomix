@@ -32,6 +32,54 @@ public final class Order {
 
     public static final int MAX_LEVELS = 6;   // max ladder tranches per side
 
+    /** The owner's rule (30 Nov 2026, "1 dollar minimum execution, $5 minimum market"), in USDT. A book level worth
+     *  less than {@link #MAKE_FLOOR_USD} is neither published by a maker nor shown to / routed to by a taker; a swap
+     *  worth less than {@link #TAKE_MIN_USD} is neither started by a taker nor answered by a maker. "Worth" is the
+     *  USDT side: Minima-side amount × price (USDT per coin), truncated to the 6-decimal USDT grain. */
+    public static final java.math.BigDecimal MAKE_FLOOR_USD = new java.math.BigDecimal("5");
+    public static final java.math.BigDecimal TAKE_MIN_USD = new java.math.BigDecimal("1");
+
+    /** USDT worth of {@code amount} coins at {@code price} USDT per coin, truncated to 6 decimals (never rounded up).
+     *  Anything non-finite or non-positive is worth 0. */
+    public static java.math.BigDecimal usdWorth(double amount, double price) {
+        if (!validPos(amount) || !validPos(price)) return java.math.BigDecimal.ZERO.setScale(6);
+        return java.math.BigDecimal.valueOf(amount).multiply(java.math.BigDecimal.valueOf(price)).setScale(6, java.math.RoundingMode.DOWN);
+    }
+    /** A USDT amount string (the USDT leg of a swap) truncated to 6 decimals; unparseable or negative is 0. */
+    public static java.math.BigDecimal usdWorth(String usdt) {
+        try {
+            java.math.BigDecimal v = new java.math.BigDecimal(usdt.trim());
+            return v.signum() > 0 ? v.setScale(6, java.math.RoundingMode.DOWN) : java.math.BigDecimal.ZERO.setScale(6);
+        } catch (RuntimeException invalid) { return java.math.BigDecimal.ZERO.setScale(6); }
+    }
+    /** "$" text for a worth: exact to 6 decimals, trailing zeros stripped ("0.7", "4.999999", "0"). */
+    public static String usdText(java.math.BigDecimal worth) {
+        java.math.BigDecimal w = worth == null ? java.math.BigDecimal.ZERO : worth.setScale(6, java.math.RoundingMode.DOWN);
+        return w.signum() == 0 ? "0" : w.stripTrailingZeros().toPlainString();
+    }
+    public static boolean underMakeFloor(double amount, double price) { return usdWorth(amount, price).compareTo(MAKE_FLOOR_USD) < 0; }
+    /** Null when a swap whose USDT leg is {@code usdt} meets the take minimum; otherwise the reason, as both the taker
+     *  start gate and the maker's decline state it: "the smallest swap is $1; this one is worth $X." */
+    public static String takeTooSmall(java.math.BigDecimal usdt) {
+        java.math.BigDecimal w = usdt == null ? java.math.BigDecimal.ZERO : usdt.setScale(6, java.math.RoundingMode.DOWN);
+        if (w.compareTo(TAKE_MIN_USD) >= 0) return null;
+        return "the smallest swap is $" + usdText(TAKE_MIN_USD) + "; this one is worth $" + usdText(w) + ".";
+    }
+    /** The taker's start refusal (before anything is reserved, recorded or locked), or null when the swap is big enough. */
+    public static String takeStartError(String usdt) {
+        String why = takeTooSmall(usdWorth(usdt));
+        return why == null ? null : "Not started, nothing was locked. T" + why.substring(1);
+    }
+    /** The maker screen's plain statement of what the floor left out; null when nothing was. */
+    public static String floorNote(int dropped, boolean nothingLeft) {
+        if (nothingLeft) return "Nothing is published: every level is under $" + usdText(MAKE_FLOOR_USD) + ", the smallest a market may show.";
+        if (dropped <= 0) return null;
+        return dropped + (dropped == 1 ? " level" : " levels") + " under $" + usdText(MAKE_FLOOR_USD) + (dropped == 1 ? " is" : " are") + " not published.";
+    }
+
+    /** Levels {@link #dropUnderFloor()} has removed from THIS order object (not serialized; the maker screen reads it). */
+    public int floorDropped;
+
     public String minimaPublicKey;   // maker's Minima public key (the HTLC counterparty field)
     public String ethAddress;        // maker's ETH receiving address
     public String commsPublicId;     // 0x + boxPk + signPk — used to seal the handshake to the maker
@@ -228,6 +276,40 @@ public final class Order {
         }
     }
 
+    /** THE make floor, in one place for both sides of the book: drop every enabled level worth less than
+     *  {@link #MAKE_FLOOR_USD} at its CURRENT size. Run after the balance clamps, so a size is what the maker's
+     *  balance actually backs — called at the end of {@link #fromJson} (every order a taker displays, routes to or
+     *  sweeps) and by {@code SwapOrderBook.publish} (every order a maker signs). A legacy single-price side is judged
+     *  by its synthetic size (ask: minimaAvail; bid: usdtAvail / price, i.e. worth usdtAvail). A side emptied here gets
+     *  its legacy scalar zeroed so {@link #effectiveBids}/{@link #effectiveAsks} cannot resurrect a synthetic level;
+     *  an order left with no level is the existing no-liquidity tombstone. Returns how many levels it dropped. */
+    public int dropUnderFloor() {
+        int dropped = 0;
+        for (Pair p : pairs.values()) {
+            if (p == null || !p.enable) continue;
+            sanitize(p);
+            if (!p.bids.isEmpty()) {
+                dropped += dropDust(p.bids);
+                p.sell = p.bids.isEmpty() ? 0 : p.bids.get(0).price;
+            } else if (validPos(p.sell) && usdWorth(usdtAvail, 1).compareTo(MAKE_FLOOR_USD) < 0) { p.sell = 0; dropped++; }
+            if (!p.asks.isEmpty()) {
+                dropped += dropDust(p.asks);
+                p.buy = p.asks.isEmpty() ? 0 : p.asks.get(0).price;
+            } else if (validPos(p.buy) && underMakeFloor(minimaAvail, p.buy)) { p.buy = 0; dropped++; }
+        }
+        floorDropped += dropped;
+        return dropped;
+    }
+
+    private static int dropDust(List<Level> levels) {
+        int n = 0;
+        for (Iterator<Level> it = levels.iterator(); it.hasNext(); ) {
+            Level l = it.next();
+            if (underMakeFloor(l.amount, l.price)) { it.remove(); n++; }
+        }
+        return n;
+    }
+
     // ---- (de)serialization — ONE pair codec shared by the signed wire format AND the local config ----
 
     /** Pair → JSON. Always writes en/buy/sell/min (0.8.x compat) + bids/asks when present. */
@@ -315,6 +397,9 @@ public final class Order {
         // trimmed to the balance, not hidden — the regression that emptied the MxUSD bid side (owner, 2026-10-22).
         r.clampAsksToBalance(java.math.BigDecimal.valueOf(r.minimaAvail), true);
         r.clampBidsToBalance(java.math.BigDecimal.valueOf(r.usdtAvail), true);
+        // …and a level worth under the make floor at that backed size is not in the book at all (owner, 30 Nov 2026):
+        // an older maker still publishes dust; a level taken down below the floor by fills disappears.
+        r.dropUnderFloor();
         return r;
     }
 

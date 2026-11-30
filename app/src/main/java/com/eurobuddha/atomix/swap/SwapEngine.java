@@ -728,6 +728,10 @@ public final class SwapEngine {
         if (!ready()) { result.err("Not ready"); return; }
         if (market == null || market != com.eurobuddha.atomix.TradingContext.active() || !market.tokenId.equalsIgnoreCase(minima.activeToken())) { result.err(OtcController.MARKET_ERROR); return; }
         if (!otc && (maker == null || maker.market != market)) { result.err(SwapOrderBook.MARKET_ERROR); return; }
+        // Take minimum ($1 of USDT, owner 30 Nov 2026): a pure calculation, synchronous, before the gas check and before
+        // the "sell" reservation — nothing is reserved, recorded or locked for a swap this small.
+        final String tooSmall = Order.takeStartError(buyTokenAmount);
+        if (tooSmall != null) { result.err(tooSmall); return; }
         // M3: a responder burst-lock (or a coin-split) draws mxUSDT from the SAME coin pool that this
         // user-initiated node-auto-select lock does; both could pick the same coin → one tx is rejected as a
         // double-spend (fund-safe) but can leave a phantom LOCKED row. Decline briefly while a responder lock or
@@ -830,6 +834,9 @@ public final class SwapEngine {
         if (!ready()) { result.err("Not ready"); return; }
         if (market == null || market != com.eurobuddha.atomix.TradingContext.active() || !market.tokenId.equalsIgnoreCase(minima.activeToken())) { result.err(OtcController.MARKET_ERROR); return; }
         if (!otc && (maker == null || maker.market != market)) { result.err(SwapOrderBook.MARKET_ERROR); return; }
+        // Take minimum ($1 of USDT): before the busy marker, the secret, the gas and MINIMA checks — nothing reserved or locked.
+        final String tooSmall = Order.takeStartError(sellTokenAmount);
+        if (tooSmall != null) { result.err(tooSmall); return; }
         final EthNet.Token token = net.token(tokenSymbol);
         if (token == null) { result.err("Unknown token " + tokenSymbol); return; }
         // Mark the start busy until its callback (initiatorStarting) — the handover must not answer OK in between.
@@ -1635,7 +1642,13 @@ public final class SwapEngine {
             // is the fund-safety boundary), replacing the ladder acceptance gate.
             OtcDb.Deal d = otcLpDeal(hash);
             if (d == null || !otcVerifySell(coin, d, reqTokenAddr)) return;
-        } else if (!acceptTakerSellMinima(coin, reqTokenAddr)) return;   // must match my published order
+        } else {
+            // Take minimum: a NEW take worth under $1 of USDT (what they asked me to pay) is declined. A take I have already
+            // begun answering has a row (recorded before the counter-leg broadcast) and is left to lockEthCounterLeg as before.
+            final String tooSmall = db.getSwap(hash) == null ? Order.takeTooSmall(Order.usdWorth(MinimaHtlc.stateAt(coin, 1))) : null;
+            if (tooSmall != null) { recordDecline(hash, "Maker declined: " + tooSmall, true); return; }
+            if (!acceptTakerSellMinima(coin, reqTokenAddr)) return;   // must match my published order
+        }
         final JSONObject operationCoin;
         try { operationCoin = new JSONObject(coin.toString()); }
         catch (org.json.JSONException invalid) { return; }
@@ -2402,6 +2415,9 @@ public final class SwapEngine {
             if (d == null || !otcVerifyBuy(c, d)) return;
         } else {
             if (myOrder == null) return;                                  // order not loaded yet — retry next cycle
+            // Take minimum: a NEW take (no row — returned above) worth under $1 of USDT is declined; my own minimum still applies after.
+            final String tooSmall = Order.takeTooSmall(Order.usdWorth(EthWallet.format(c.amount, decimalsOf(c.tokenContract), 18)));
+            if (tooSmall != null) { declineNote(hash, tooSmall); return; }
             if (!acceptTakerBuyMinima(c)) { declineNote(hash, "it didn't fit any level of your ladder (price, level size, or minimum)"); return; }
         }
         // Claim a burst slot AND the cross-engine per-hash marker atomically (under the shared CP_LOCKING monitor):

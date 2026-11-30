@@ -145,6 +145,9 @@ public final class SwapOrderBook {
         if (!current(order, generation) || !authorized.getAsBoolean()) { cb.onFailed(MARKET_ERROR); return; }
         final String destination = order.market.orderBookAddr;
         try {
+            // The make floor, at the one place every order is signed (after publishFresh's balance clamps): a level
+            // worth under $5 is not published; an order left with none goes out as the no-liquidity tombstone.
+            order.dropUnderFloor();
             order.ts = System.currentTimeMillis();
             order.commsPublicId = id.publicId();
             byte[] msg = order.toJson().toString().getBytes(StandardCharsets.UTF_8);

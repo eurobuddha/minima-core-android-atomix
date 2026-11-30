@@ -1161,15 +1161,23 @@ public class MainActivity extends AppCompatActivity {
                 SwapLog.d("fg manual publish OK " + txpowid);
                 if (peg == PriceOracle.PEG_APPLIED || wide) PriceOracle.commitPeg(prefs, pegMid, wide);   // baseline moves only on a CONFIRMED publish
                 engine.setMyOrder(o);
-                orderStatus = !o.hasLiquidity() ? "✓ Order withdrawn — removed from the book" : wide
+                orderStatus = floorStatus(o, !o.hasLiquidity() ? "✓ Order withdrawn — removed from the book" : wide
                         ? "✓ Order live — pegged to " + PriceOracle.source() + " (feed stale — defensive spread; auto-tightens when it recovers)"
                         : peg == PriceOracle.PEG_APPLIED
                         ? "✓ Order live — pegged to " + PriceOracle.source() + " (mid " + fmtPrice(PriceOracle.mid()) + "), auto-reprices"
-                        : "✓ Order published — auto-refreshes every 30 min";
+                        : "✓ Order published — auto-refreshes every 30 min");
                 render(); ui.postDelayed(MainActivity.this::scanOrderBook, 2000);
             }
             @Override public void onFailed(String message) { orderStatus = "Publish failed: " + message; SwapLog.w("fg manual publish FAIL: " + message); render(); }
         }));
+    }
+
+    /** A publish result as the maker sees it: what the make floor left out is said, never dropped silently; an order the
+     *  floor emptied went out as the no-liquidity tombstone, and the maker is told nothing is published. */
+    private static String floorStatus(Order o, String status) {
+        if (o.floorDropped <= 0) return status;
+        if (!o.hasLiquidity()) return Order.floorNote(o.floorDropped, true);
+        return status + "\n" + Order.floorNote(o.floorDropped, false);
     }
 
     /** Keep a published order live + its advertised size current: re-publish ~every 30 min (fresh sendable),
@@ -1300,7 +1308,7 @@ public class MainActivity extends AppCompatActivity {
                 SwapLog.d((live ? "fg order edit OK " : "fg order withdraw OK ") + txpowid);
                 if (peg == PriceOracle.PEG_APPLIED || wide) PriceOracle.commitPeg(prefs, pegMid, wide);   // baseline moves only on a CONFIRMED publish
                 engine.setMyOrder(o);
-                orderStatus = o.hasLiquidity() ? "✓ Order updated" : "✓ Order withdrawn — removed from the book";
+                orderStatus = floorStatus(o, o.hasLiquidity() ? "✓ Order updated" : "✓ Order withdrawn — removed from the book");
                 render(); ui.postDelayed(MainActivity.this::scanOrderBook, 2000);
             }
             @Override public void onFailed(String message) { orderStatus = (live ? "Update" : "Withdraw") + " failed: " + message; render(); }
@@ -1635,14 +1643,22 @@ public class MainActivity extends AppCompatActivity {
     /** Live ladder summary in the editor: level counts, best prices, side totals, crossed warning. */
     private void updateLadderPreview(TextView pv, EditText[][] askRows, EditText[][] bidRows) {
         if (!marketRowsValid(askRows, bidRows)) { invalidMarketDraft(pv); return; }
-        int nA = 0, nB = 0; double bestAsk = Double.MAX_VALUE, bestBid = 0, sumA = 0, sumB = 0;
+        // Only levels at or over the make floor ($5) count: the rest are not published (Order.dropUnderFloor) — say so.
+        int nA = 0, nB = 0, under = 0; double bestAsk = Double.MAX_VALUE, bestBid = 0, sumA = 0, sumB = 0;
         for (EditText[] row : askRows) {
             double px = parseD(row[0].getText().toString(), 0), am = parseD(row[1].getText().toString(), 0);
-            if (px > 0 && am > 0) { nA++; sumA += am; if (px < bestAsk) bestAsk = px; }
+            if (px > 0 && am > 0 && Order.underMakeFloor(am, px)) under++;
+            else if (px > 0 && am > 0) { nA++; sumA += am; if (px < bestAsk) bestAsk = px; }
         }
         for (EditText[] row : bidRows) {
             double px = parseD(row[0].getText().toString(), 0), am = parseD(row[1].getText().toString(), 0);
-            if (px > 0 && am > 0) { nB++; sumB += am; if (px > bestBid) bestBid = px; }
+            if (px > 0 && am > 0 && Order.underMakeFloor(am, px)) under++;
+            else if (px > 0 && am > 0) { nB++; sumB += am; if (px > bestBid) bestBid = px; }
+        }
+        if (under > 0 && nA == 0 && nB == 0) {
+            pv.setText(Order.floorNote(under, true));
+            pv.setTextColor(Design.RED());
+            return;
         }
         if (nA > 0 && nB > 0 && bestBid >= bestAsk) {
             pv.setText("⚠ Crossed — best bid " + fmtPrice(bestBid) + " ≥ best ask " + fmtPrice(bestAsk) + ": you'd sell cheaper than you buy");
@@ -1651,8 +1667,9 @@ public class MainActivity extends AppCompatActivity {
         }
         String bidS = nB > 0 ? (nB + " lvl · best " + fmtPrice(bestBid) + " · " + abbrev(sumB) + " M") : "none";
         String askS = nA > 0 ? (nA + " lvl · best " + fmtPrice(bestAsk) + " · " + abbrev(sumA) + " M") : "none";
-        pv.setText("BIDS  " + bidS + "\nASKS  " + askS);
-        pv.setTextColor(Design.DIM());
+        String floor = Order.floorNote(under, false);
+        pv.setText("BIDS  " + bidS + "\nASKS  " + askS + (floor == null ? "" : "\n" + floor));
+        pv.setTextColor(floor == null ? Design.DIM() : Design.RED());
     }
 
     private static TextWatcher onChange(Runnable r) {
@@ -1752,7 +1769,8 @@ public class MainActivity extends AppCompatActivity {
         info.setText((sellMinima ? "Sell " + ccy() + " → " + symbol : "Buy " + ccy() + " ← " + symbol)
                 + "\nPrice: " + trim(price) + " " + symbol + " per " + ccy()
                 + "\nThis level: up to " + abbrev(maxAmount) + " " + ccy()
-                + (min > 0 ? "\nMin: " + trim(min) + " " + ccy() : ""));
+                + (min > 0 ? "\nMin: " + trim(min) + " " + ccy() : "")
+                + "\nSmallest swap: $" + Order.usdText(Order.TAKE_MIN_USD) + " of USDT");
         info.setTextColor(Design.DIM()); info.setTextSize(13f); info.setTypeface(Design.sans()); info.setLineSpacing(dp(3), 1f); info.setPadding(0, 0, 0, dp(10));
         box.addView(info);
 
@@ -1801,9 +1819,17 @@ public class MainActivity extends AppCompatActivity {
             double m = parseD(minima, 0);
             if (m > maxAmount + 1e-9) { toast("This level takes up to " + abbrev(maxAmount) + " " + ccy() + " — more will be auto-declined"); return; }
             if (min > 0 && m < min) { toast("Below the maker's minimum (" + trim(min) + " " + ccy() + ")"); return; }
+            String small = smallTake(usdt);
+            if (small != null) { toast(small); return; }
             startSwap(maker, symbol, sellMinima, minima, usdt);
             editor.dismiss();
         });
+    }
+
+    /** The take minimum said up front (the engine refuses the same swap anyway): null when {@code usdt} is at least $1. */
+    private static String smallTake(String usdt) {
+        String why = Order.takeTooSmall(Order.usdWorth(usdt));
+        return why == null ? null : "T" + why.substring(1);
     }
 
     /** Match the existing six-decimal trade grain before a quote or review is offered. */
@@ -2598,6 +2624,8 @@ public class MainActivity extends AppCompatActivity {
         if (maxAmount > 0 && parseD(minima, 0) > maxAmount + 1e-9) {
             toast("Best level takes up to " + abbrev(maxAmount) + " " + ccy() + " — reduce the amount"); return;
         }
+        String small = smallTake(usdt);
+        if (small != null) { toast(small); return; }
         // NI-1 (RULE 1): show the FULL counterparty key on its own line at the moment funds are committed —
         // never a truncated form the user can't verify against the maker.
         String msg = sellMinima
@@ -2655,6 +2683,7 @@ public class MainActivity extends AppCompatActivity {
 
     private String sweepEmptyMsg(SweepPlan p) {
         if ("below-min".equals(p.stopReason)) return "That's below the makers' minimum trade size.";
+        if ("below-take-min".equals(p.stopReason)) return p.smallTake;
         return "No liquidity available to fill that right now.";
     }
 
@@ -2701,6 +2730,8 @@ public class MainActivity extends AppCompatActivity {
             String msg = "Fills " + abbrev(plan.filledMinima) + " of " + abbrev(plan.target) + " " + ccy() + " — ";
             if (!sell && "slippage".equals(plan.stopReason))
                 msg += "the rest is priced beyond your " + pctStr(plan.slippagePct) + "% slippage.";
+            else if (plan.smallTake != null)
+                msg += "the rest would be a part worth under $" + Order.usdText(Order.TAKE_MIN_USD) + ", the smallest swap.";
             else
                 msg += "the rest isn't available in the book right now.";
             pw.setText(msg);
@@ -2915,7 +2946,8 @@ public class MainActivity extends AppCompatActivity {
     private static final class SweepPlan {
         final boolean sell; final java.util.List<SweepLeg> legs = new java.util.ArrayList<>();
         double target, filledMinima, totalUsdt, avgPrice, worstPrice, slippagePct;
-        boolean partial; String stopReason = "filled";   // filled | leg-cap | book-exhausted | below-min | slippage
+        boolean partial; String stopReason = "filled";   // filled | leg-cap | book-exhausted | below-min | below-take-min | slippage
+        String smallTake;   // the first part skipped for being worth under the take minimum, said as the engine says it
         SweepPlan(boolean sell) { this.sell = sell; }
     }
 
@@ -3018,6 +3050,8 @@ public class MainActivity extends AppCompatActivity {
             SweepLeg leg = new SweepLeg(maker, price, minimaStr, usdtStr);
             if (leg.minimaD <= EPS || leg.usdtD <= EPS) continue;
             if (mn > 0 && leg.minimaD < mn - EPS) { skippedForMin = true; continue; }   // grain floor slipped below min — skip (strict: never emit a leg the maker auto-declines)
+            String small = smallTake(usdtStr);   // never plan a part the engine refuses to start (take minimum, $1)
+            if (small != null) { if (plan.smallTake == null) plan.smallTake = small; continue; }
 
             if (!Double.isFinite(plan.filledMinima + leg.minimaD) || !Double.isFinite(plan.totalUsdt + leg.usdtD)) { plan.partial = true; break; }
             if (bestPrice <= 0) bestPrice = price;   // anchor slippage on the FIRST leg actually taken (best fillable)
@@ -3032,6 +3066,7 @@ public class MainActivity extends AppCompatActivity {
 
         if (remaining > dust) plan.partial = true;
         if (plan.legs.isEmpty() && skippedForMin && "filled".equals(plan.stopReason)) plan.stopReason = "below-min";   // nothing filled ONLY because every maker's min exceeded the amount
+        if (plan.legs.isEmpty() && plan.smallTake != null && "filled".equals(plan.stopReason)) plan.stopReason = "below-take-min";
         if (plan.partial && "filled".equals(plan.stopReason)) plan.stopReason = "book-exhausted";
         plan.avgPrice = plan.filledMinima > 0 ? plan.totalUsdt / plan.filledMinima : 0;
         return plan;
