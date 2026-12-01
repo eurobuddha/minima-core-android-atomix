@@ -630,6 +630,7 @@ public class MainActivity extends AppCompatActivity {
                     .putBoolean("auto_publish", false)
                     .putBoolean(PriceOracle.P_ENABLE, false)
                     .putBoolean(PriceOracle.P_WITHDRAWN, true)
+                    .putBoolean(WITHDRAWN_BY_USER, false)   // 0.2.57: the arriving currency was not withdrawn by the user
                     .remove("last_publish_ok")
                     // The OTC side must quiesce with the order side. Left armed, the service kept scanning the
                     // ARRIVING currency's OTC board against a stamp earned on the LEAVING one's — a guaranteed
@@ -1370,6 +1371,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void saveOrder(Order o) {
+        o.cleanPrices();   // 0.2.57: a hand-typed price is saved as the number that gets signed (the responder arms from this)
         prefs.edit().putString("order_config", Order.toConfigJson(o)).apply();
         if (engine != null) engine.setMyOrder(PriceOracle.armSafe(o, prefs));   // arm the responder match guard immediately
     }

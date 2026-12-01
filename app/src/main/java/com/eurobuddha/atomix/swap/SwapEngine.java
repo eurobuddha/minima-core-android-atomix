@@ -273,8 +273,12 @@ public final class SwapEngine {
         final int block;
         final EthNet network = net;
         final EthRpc connection = rpc;
+        // 0.2.57: whether the taker announced this take, read ONCE when the attempt starts. A later poll removes the hash
+        // from `incoming` as soon as the row exists, and re-reading it at signing time aborted an honoured lock for good.
+        final boolean announced;
         CounterLeg(EthHtlc.Contract contract, com.eurobuddha.atomix.TradingContext market, long generation, int block) {
             this.contract = contract; hash = contract.hashlock; this.market = market; this.generation = generation; this.block = block;
+            announced = hash != null && incoming.contains(MinimaHtlc.normKey(hash));
         }
         boolean owned() { synchronized (CP_LOCKING) { return cpAttempts.get(hash) == this; } }
         boolean current() {
@@ -292,7 +296,7 @@ public final class SwapEngine {
                 OtcDb.Deal deal = otcLpDeal(hash);
                 return deal != null && otcVerifyBuy(contract, deal);
             }
-            return myOrder != null && myOrder.market() == market && buyAnswerable(contract, block);
+            return myOrder != null && myOrder.market() == market && buyAnswerable(contract, block, announced);
         }
         void release() {
             synchronized (CP_LOCKING) {
@@ -2356,8 +2360,8 @@ public final class SwapEngine {
             inflight.remove("cpEth:" + hash);
             ui.post(() -> notifier.notify("Locked your " + token.symbol, "Waiting for the counterparty to reveal the secret"));
         } catch (Exception e) {
-            inflight.remove("cpEth:" + hash);
-            counterLegFailed(hash, e, wroteNewRow);
+            // 0.2.57: settle the row first; only then may another attempt start (the marker is released whatever happens)
+            try { counterLegFailed(hash, e, wroteNewRow); } finally { inflight.remove("cpEth:" + hash); }
         }
     }
 
@@ -3302,13 +3306,16 @@ public final class SwapEngine {
      *  one of my orders replaced at most HONOUR_GRACE_BLOCKS before {@code tip}? Judged at the tip, never by a notice's
      *  block: a notice coin can be posted in advance, so its block proves nothing about when the taker priced. */
     boolean buyAnswerable(EthHtlc.Contract c, int tip) {
+        return buyAnswerable(c, tip, c.hashlock != null && incoming.contains(MinimaHtlc.normKey(c.hashlock)));
+    }
+    boolean buyAnswerable(EthHtlc.Contract c, int tip, boolean announced) {
         Order cur = myOrder;
         if (cur == null) return false;
         BigDecimal amt = dec(EthWallet.format(c.requestAmount, 18, 18));
         Order.Level l = buyFit(cur, c, null);
         if (l != null) { if (l != SCALAR) OrderHistory.noteFill(cur, false, l.price, c.hashlock, amt); return true; }
         if (!liveNow(cur)) { OrderHistory.clear(); return false; }
-        if (tip <= 0 || c.hashlock == null || !incoming.contains(MinimaHtlc.normKey(c.hashlock))) return false;
+        if (tip <= 0 || c.hashlock == null || !announced) return false;
         for (OrderHistory.Entry h : OrderHistory.replaced()) {
             if (tip > h.replacedAtBlock + Order.HONOUR_GRACE_BLOCKS) continue;
             Order.Level r = buyFit(h.order, c, c.hashlock);
