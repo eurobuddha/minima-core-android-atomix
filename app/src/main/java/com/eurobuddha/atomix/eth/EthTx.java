@@ -19,12 +19,14 @@ public final class EthTx {
 
     private static final BigInteger FALLBACK_GAS_PRICE = BigInteger.valueOf(1_000_000_000L); // 1 gwei (only used when eth_gasPrice returns ≤0)
 
+    /** The refusal {@link #requireAuthorized} throws: the operation was superseded before anything was sent. */
+    public static final String SESSION_CHANGED = "Wallet session changed. Review again.";
     /** Matches NodeApi's fail-closed BooleanSupplier contract. No signed transaction is sent on refusal. */
     public static void requireAuthorized(java.util.function.BooleanSupplier authorized) {
         boolean allowed;
         try { allowed = authorized != null && authorized.getAsBoolean(); }
         catch (RuntimeException failure) { allowed = false; }
-        if (!allowed) throw new IllegalStateException("Wallet session changed. Review again.");
+        if (!allowed) throw new IllegalStateException(SESSION_CHANGED);
     }
 
     // Reuse ETH Wallet's hard fee caps (1500 gwei / 1M gas), checked before signing.

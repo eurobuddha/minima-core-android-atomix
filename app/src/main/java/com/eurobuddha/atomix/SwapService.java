@@ -397,7 +397,10 @@ public class SwapService extends Service {
         if (IdentityWatch.halted()) { SwapLog.skip("bgpub", "HALTED: app keys do not match the node"); return; }
         if (Handover.active()) return;   // handed over to Dexicon — no market from this app
         if (identity == null || myMinimaPk == null || !wallet.ready()) { SwapLog.skip("bgpub", "waiting: identity/wallet not ready"); return; }
-        if (!prefs.getBoolean("auto_publish", false)) return;
+        if (!prefs.getBoolean("auto_publish", false)) {   // withdrawn by the user: never re-published; a withdraw that did not go out is sent again
+            SwapOrderBook.resendOwedTombstone(node, ls, identity, loadOrder(), myMinimaPk, wallet.address());
+            return;
+        }
         long okStamp = prefs.getLong("last_publish_ok", 0);
         boolean reprice = PriceOracle.shouldReprice(prefs, okStamp);
         // Belt throttle: while publishes "succeed" but never land on-chain (vault locked → pending),
@@ -704,6 +707,8 @@ public class SwapService extends Service {
             return ccy + " market withdrawn — waiting for the price feed";
         if (prefs.getBoolean("auto_publish", false) || prefs.getBoolean("otc_auto", false))
             return ccy + " market live — keeping it published";
+        if (prefs.getBoolean(MainActivity.WITHDRAWN_BY_USER, false))
+            return ccy + " market withdrawn by you — it stays off until you publish it";
         return "Watching " + ccy + " swaps";
     }
 

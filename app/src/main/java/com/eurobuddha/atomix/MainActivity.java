@@ -112,6 +112,14 @@ public class MainActivity extends AppCompatActivity {
     static final long REPUBLISH_INTERVAL_MS = (Order.KEEPALIVE_SECS - Order.REPUBLISH_EARLY_SECS) * 1000L;
     /** What a manual publish says: the cadence the order really re-publishes at (REPUBLISH_INTERVAL_MS, 10 min), not
      *  the 15-min promise it signs (0.2.54; it said 15). Package-private: KeepAliveCadenceTest. */
+    /** 0.2.56: set by the user's own withdraw / disable, cleared by the user's own Publish (parked per currency). */
+    static final String WITHDRAWN_BY_USER = "withdrawn_by_user";
+    static final String WITHDRAWN_BY_YOU_STATUS = "✓ Withdrawn by you — removed from the book. It stays off until you publish it again.";
+    /** A user withdraw whose tombstone did not go out: the market is still off (nothing answers takes from it, nothing
+     *  re-publishes it) and the keep-alive sends the withdraw again (PublishGate.tombstoneOwed). */
+    static String withdrawFailedStatus(String message) {
+        return "Withdraw failed: " + message + ". Your market stays off: no take is answered from it, nothing re-publishes it, and the withdraw is sent again automatically.";
+    }
     static String publishedNote() { return "✓ Order published — auto-refreshes every " + (REPUBLISH_INTERVAL_MS / 60_000) + " min"; }
     /** The OTC availability board has no keep-alive promise and is read 1 h deep: its cadence stays 30 min. */
     static final long OTC_REPUBLISH_INTERVAL_MS = 30 * 60_000;
@@ -672,7 +680,7 @@ public class MainActivity extends AppCompatActivity {
             "otc_sell_size", "otc_buy_size" };
     // otc_enable/otc_auto park WITH their sizes: the switch now disarms OTC per currency, so the flags have to be
     // remembered per currency too, and restoring a flag without its sizes would arm the other market's numbers.
-    private static final String[] MKT_BOOL = { "auto_publish", PriceOracle.P_ENABLE, "otc_enable", "otc_auto" };
+    private static final String[] MKT_BOOL = { "auto_publish", PriceOracle.P_ENABLE, "otc_enable", "otc_auto", WITHDRAWN_BY_USER };
 
     /** Park the ACTIVE currency's market CONFIG under its own key (static + prefs-only so it's unit-testable). */
     static void snapshotMarket(android.content.SharedPreferences prefs, String curKey) {
@@ -1178,7 +1186,7 @@ public class MainActivity extends AppCompatActivity {
         final double pegMid = PriceOracle.appliedMid();
         PublishGate.bumpGen();   // manual supersedes auto: any in-flight AUTO publish result is now stale
         final long gen = PublishGate.gen();   // …and a LATER user action supersedes THIS one the same way
-        prefs.edit().putBoolean("auto_publish", true).apply();   // opt in to keep it live + fresh
+        prefs.edit().putBoolean("auto_publish", true).putBoolean(WITHDRAWN_BY_USER, false).apply();   // opt in to keep it live + fresh
         orderStatus = "Publishing your order…";
         SwapLog.d("fg manual publish attempt");
         render();
@@ -1219,7 +1227,10 @@ public class MainActivity extends AppCompatActivity {
         if (IdentityWatch.halted()) { SwapLog.skip("fgpub", "HALTED: app keys do not match the node"); return; }
         if (Handover.active()) return;   // handed over to Dexicon — no market from this app
         if (identity == null || myMinimaPk == null || !wallet.ready()) { SwapLog.skip("fgpub", "waiting: identity/wallet not ready"); return; }
-        if (!prefs.getBoolean("auto_publish", false)) return;
+        if (!prefs.getBoolean("auto_publish", false)) {   // withdrawn by the user: never re-published; a withdraw that did not go out is sent again
+            SwapOrderBook.resendOwedTombstone(node, ls, identity, loadOrder(), myMinimaPk, wallet.address());
+            return;
+        }
         long okStamp = prefs.getLong("last_publish_ok", 0);
         boolean reprice = PriceOracle.shouldReprice(prefs, okStamp);
         if (!reprice && System.currentTimeMillis() - okStamp < REPUBLISH_INTERVAL_MS) return;
@@ -1328,7 +1339,8 @@ public class MainActivity extends AppCompatActivity {
         final double pegMid = PriceOracle.appliedMid();
         PublishGate.bumpGen();   // user edit/withdraw supersedes any in-flight AUTO publish (it must not resurrect old liquidity)
         final long gen = PublishGate.gen();   // …and a LATER user action / peg tombstone supersedes THIS one
-        if (!live) prefs.edit().putBoolean("auto_publish", false).apply();   // disabled/emptied → stop keeping it live
+        // disabled/emptied → stop keeping it live; 0.2.56: remembered as the user's own withdraw (said in those words)
+        if (!live) prefs.edit().putBoolean("auto_publish", false).putBoolean(WITHDRAWN_BY_USER, true).apply();
         orderStatus = live ? "Updating your order…" : "Withdrawing your order…";
         SwapLog.d(live ? "fg order edit publish attempt" : "fg order withdraw (tombstone) attempt");
         render();
@@ -1339,10 +1351,13 @@ public class MainActivity extends AppCompatActivity {
                 SwapLog.d((live ? "fg order edit OK " : "fg order withdraw OK ") + txpowid);
                 if (peg == PriceOracle.PEG_APPLIED || wide) PriceOracle.commitPeg(prefs, pegMid, wide);   // baseline moves only on a CONFIRMED publish
                 engine.setMyOrder(o);
-                orderStatus = floorStatus(o, o.hasLiquidity() ? "✓ Order updated" : "✓ Order withdrawn — removed from the book");
+                orderStatus = floorStatus(o, o.hasLiquidity() ? "✓ Order updated" : WITHDRAWN_BY_YOU_STATUS);
                 render(); ui.postDelayed(MainActivity.this::scanOrderBook, 2000);
             }
-            @Override public void onFailed(String message) { orderStatus = (live ? "Update" : "Withdraw") + " failed: " + message; render(); }
+            @Override public void onFailed(String message) {
+                // 0.2.56 (atomix-mds 0.1.86 / 0.1.88): a withdraw stays a withdraw even when its send failed
+                orderStatus = live ? "Update failed: " + message : withdrawFailedStatus(message); render();
+            }
         };
         if (live) engine.ensureLadderCoins(o, !SWEEP_ACTIVE, () -> engine.publishFresh(ls, identity, o, gen, cb));
         else      SwapOrderBook.publish(node, ls, identity, o, cb);   // tombstone: no coins/balance read needed
@@ -3829,6 +3844,8 @@ public class MainActivity extends AppCompatActivity {
         boolean initiator = "INITIATOR".equals(s.role);
         String never = neverLocked(s);
         if (never != null) return never;   // 0.2.52: closed as never locked — say so, in the node's words when known
+        String unanswered = unanswered(s);
+        if (unanswered != null) return unanswered;   // 0.2.56: my counter-leg did not read back as sent — say why, never "locked"
         switch (s.status) {
             case SwapDb.ST_STARTED:
                 return "Locked your " + s.sellAmount + " " + TradingContext.shown(s.sellToken) + " — waiting for the counterparty to lock their side.";
@@ -3851,8 +3868,14 @@ public class MainActivity extends AppCompatActivity {
         return db == null || !SwapDb.ST_ERROR.equals(s.status) ? null : SwapEngine.neverLockedReason(db.getEvents(s.hash));
     }
 
+    /** 0.2.56: my USDT counter-leg row that never read back as sent: the newest recorded reason (SwapEngine.unansweredNote). */
+    private String unanswered(SwapDb.Swap s) {
+        return db == null || !SwapDb.ST_LOCKED.equals(s.status) ? null : SwapEngine.unansweredNote(s, db.getEvents(s.hash));
+    }
+
     private String statusLabel(SwapDb.Swap s) {
         if (neverLocked(s) != null) return "not locked";
+        if (unanswered(s) != null) return "not answered yet";
         switch (s.status) {
             case SwapDb.ST_STARTED:  return "waiting";
             case SwapDb.ST_LOCKED:   return "locked";
