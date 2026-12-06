@@ -68,6 +68,20 @@ public class HandoverTest {
         return db;
     }
 
+    @Test public void poolSwapPreventsHandoverUntilRecoveredOrSettled() throws Exception {
+        String digest = "0x" + "ab".repeat(32), key = "pool_quote_test";
+        Map<String,Object> rows = new HashMap<>();
+        SharedPreferences p = prefs(rows);
+        doAnswer(invocation -> rows).when(p).getAll();
+        rows.put(key + "_lastBuy", digest);
+        assertTrue(Handover.inFlight(db(), Collections.emptyList(), false, p).get(0).contains("unreadable"));
+        org.json.JSONObject job = new org.json.JSONObject().put("digest", digest).put("finished", false);
+        rows.put(key + "_buy_" + digest, job.toString());
+        assertTrue(Handover.inFlight(db(), Collections.emptyList(), false, p).get(0).contains(digest));
+        rows.put(key + "_buy_" + digest, job.put("finished", true).toString());
+        assertTrue(Handover.inFlight(db(), Collections.emptyList(), false, p).isEmpty());
+    }
+
     @Test public void anyNonTerminalSwapInEitherCurrencyBlocks() {
         String h1 = "0x" + "11".repeat(32), h2 = "0x" + "22".repeat(32);
         SwapDb db = db(

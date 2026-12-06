@@ -90,7 +90,7 @@ public class NodeApi implements com.eurobuddha.account.Transport {
         return READ_TIMEOUT_MS;
     }
 
-    private MinimaAPI mApi;
+    private volatile MinimaAPI mApi;
     private final Handler mMain = new Handler(Looper.getMainLooper());
     private final PairingListener mPairing;
     private final Context mContext;
@@ -275,6 +275,15 @@ public class NodeApi implements com.eurobuddha.account.Transport {
                 } finally { end(); }
             }
         });
+    }
+
+    @Override public boolean supportsStatelessTxnCheck() {
+        return mApi.supportsStatelessTxnCheck();
+    }
+
+    @Override public int transactionLinkHexLimit() {
+        // Leave room for the command name, random row ID, data label and post options.
+        return com.eurobuddha.account.VirtualWallet.transactionHexLimit(mApi.maxCommandChars());
     }
 
     /** Straight to the node: the Trading Account reaches it only through this (reads, newscript, the signed postfrom). */

@@ -102,6 +102,15 @@ public final class EthTx {
         return submit(rpc,creds,chainId,to,data,value,gasLimit,gasPrice,authorized,null);
     }
 
+    public static String sendCapped(EthRpc rpc,Credentials creds,long chainId,String to,String data,BigInteger value,
+                                    BigInteger gas,BigInteger cap,BigInteger tip,String operation,
+                                    java.util.function.BooleanSupplier authorized) throws Exception {
+        requireAuthorized(authorized);
+        requireFees(cap,gas);
+        return com.eurobuddha.minimaapi.ethereum.EthereumTransactions.shared().sendCapped(
+                rpcFor(rpc),creds,chainId,to,data,value,gas,cap,tip,operation,()->requireAuthorized(authorized));
+    }
+
     private static String submit(EthRpc rpc,Credentials creds,long chainId,String to,String data,BigInteger value,
                                  BigInteger gas,BigInteger price,java.util.function.BooleanSupplier authorized,String operation) throws Exception {
         requireAuthorized(authorized);

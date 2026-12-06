@@ -74,6 +74,7 @@ public class SwapService extends Service {
     private int alertId = 5100;
 
     private final Handler h = new Handler(Looper.getMainLooper());
+    private volatile boolean serviceStopped;
     private SharedPreferences prefs;
     private LazySodium ls;
     private NodeApi node;
@@ -83,6 +84,7 @@ public class SwapService extends Service {
     private SwapEngine engine;
     private CommsIdentity identity;       // to sign order-book republishes in the background
     private CryptoProvider crypto;        // to open buyers' sealed hashlock handshakes
+    private volatile CryptoProvider poolCrypto;
     private CommsScanner takeScanner;
     private CommsScanner otcScanner;
     private OtcDb otcDb;
@@ -190,6 +192,7 @@ public class SwapService extends Service {
     }
 
     @Override public void onDestroy() {
+        serviceStopped=true;
         super.onDestroy();
         h.removeCallbacksAndMessages(null);
         if (engine != null) engine.shutdown();
@@ -267,8 +270,12 @@ public class SwapService extends Service {
                 new Thread(() -> {
                     try {
                         byte[] seed = ikm.startsWith("0x") ? Hex.from(ikm) : ikm.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                        CommsIdentity id = CommsIdentity.fromSeed(ls, seed, TradingContext.active().hkdfContext);
-                        h.post(() -> { identity = id; crypto = new LocalEcCryptoProvider(ls, id); identityDeriving = false; SwapLog.d("svc comms identity ready"); });
+                        TradingContext market = TradingContext.active();
+                        CommsIdentity id = CommsIdentity.fromSeed(ls, seed, market.hkdfContext);
+                        CryptoProvider selected = new LocalEcCryptoProvider(ls, id);
+                        CryptoProvider nativeMarket = market == TradingContext.MINIMA ? selected : new LocalEcCryptoProvider(ls,
+                                CommsIdentity.fromSeed(ls, seed, TradingContext.MINIMA.hkdfContext));
+                        h.post(() -> { identity = id; crypto = selected; poolCrypto = nativeMarket; identityDeriving = false; SwapLog.d("svc comms identity ready"); });
                     } catch (Exception e) {
                         h.post(() -> { identityDeriving = false; SwapLog.w("svc identity derive failed: " + e.getClass().getSimpleName()); });
                     }
@@ -301,6 +308,12 @@ public class SwapService extends Service {
         ensureDerivations();
         // Stand down while the Activity is foreground (it polls then) or mid-sweep — its sequential legs
         // own the ETH "pending" nonce / mxUSDT coin selection; a Service poll could submit a colliding tx.
+        if(!MainActivity.FOREGROUND && !MainActivity.SWEEP_ACTIVE && poolCrypto!=null && wallet.ready()){
+            final CryptoProvider channel=poolCrypto;
+            final org.web3j.crypto.Credentials owner=wallet.creds();
+            com.eurobuddha.atomix.swap.PoolBuyJob.advance(this,prefs,node,minima,owner,channel,
+                    ()->!serviceStopped && !MainActivity.FOREGROUND && !MainActivity.SWEEP_ACTIVE && paired && poolCrypto==channel && owner==wallet.creds(),null);
+        }
         if (!MainActivity.FOREGROUND && !MainActivity.SWEEP_ACTIVE && engine != null) {
             // Re-arm the responder guard from the PERSISTED config on EVERY pass, BEFORE poll() — a
             // cancel/edit made in the other host must reach this engine's guard (a cancelled order's

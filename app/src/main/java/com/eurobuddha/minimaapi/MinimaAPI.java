@@ -85,6 +85,8 @@ public class MinimaAPI {
     private final java.util.Map<String, JSONObject> registrations = new java.util.LinkedHashMap<>();
     private final java.util.List<Runnable> awaitingNode = new java.util.ArrayList<>();
     private String nodePackage;
+    private volatile int maxCommandChars;
+    private volatile boolean statelessTxnCheck;
     private boolean discovering;
     private boolean ambiguous;
     private int discoveryGeneration;
@@ -391,7 +393,12 @@ public class MinimaAPI {
         dispatch(confirm, r -> {});
     }
 
+    public int maxCommandChars() { return destroyed ? 0 : maxCommandChars; }
+    public boolean supportsStatelessTxnCheck() { return !destroyed && statelessTxnCheck; }
+
     private void Register(MinimaAPIListener zListener){
+        statelessTxnCheck = false;
+        maxCommandChars = 0;
         discovering = true;
         registrations.clear();
         final int generation = ++discoveryGeneration;
@@ -418,6 +425,8 @@ public class MinimaAPI {
             ambiguous = nodePackage == null && registrations.size() > 1;
             if (nodePackage != null) pinnedNode = nodePackage;
             JSONObject result = nodePackage == null ? routingFailure() : registrations.get(nodePackage);
+            maxCommandChars = MinimaAPIResponse.verifiedCommandLimit(result);
+            statelessTxnCheck = maxCommandChars > 0 && Boolean.TRUE.equals(result.opt("txnCheckData"));
             java.util.List<Runnable> waiting = new java.util.ArrayList<>(awaitingNode);
             awaitingNode.clear();
             if (zListener != null) zListener.response(result);

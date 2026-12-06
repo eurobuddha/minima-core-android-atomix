@@ -43,6 +43,28 @@ public class MinimaAPIResponseTest {
         assertTrue(multibyte.length()<MinimaAPIResponse.MAX_BYTES);
         assertTrue(MinimaAPIResponse.parse(multibyte).has("transporterror"));
     }
+    @Test public void oversizedCommandsRequireASelectedVerifiedPairingWithFileReplies() throws Exception {
+        JSONObject registration = new JSONObject().put("status", true).put("enabled", true)
+                .put("verified", true).put("fileResponses", true).put("maxCommandChars", 256000);
+        assertEquals(256000, MinimaAPIResponse.verifiedCommandLimit(registration));
+        assertEquals(132096, com.eurobuddha.account.VirtualWallet.transactionHexLimit(256000));
+        assertEquals(64000, com.eurobuddha.account.VirtualWallet.transactionHexLimit(64128));
+        assertEquals(40000, com.eurobuddha.account.VirtualWallet.transactionHexLimit(Integer.MIN_VALUE));
+        for (String flag : new String[]{"status", "enabled", "verified", "fileResponses"}) {
+            registration.put(flag, false);
+            assertEquals(0, MinimaAPIResponse.verifiedCommandLimit(registration));
+            registration.put(flag, "true");
+            assertEquals(0, MinimaAPIResponse.verifiedCommandLimit(registration));
+            registration.put(flag, true);
+        }
+        for (Object maximum : new Object[]{0, -1, "256000", 256000.5, 2147483648L}) {
+            registration.put("maxCommandChars", maximum);
+            assertEquals(0, MinimaAPIResponse.verifiedCommandLimit(registration));
+        }
+        registration.remove("maxCommandChars");
+        assertEquals(0, MinimaAPIResponse.verifiedCommandLimit(registration));
+    }
+
     @Test public void pairingIdsAcceptExistingCaseButNotPartialCorruption() {
         assertTrue(MinimaAPI.validPairingId("0x"+"abCD".repeat(8)));
         for(String s:new String[]{"{\"status\":true}\0junk",null,"","0xaa","0x"+"gg".repeat(16),"0x"+"aa".repeat(17)})

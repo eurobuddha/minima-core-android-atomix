@@ -65,6 +65,14 @@ import com.eurobuddha.atomix.eth.EthTx;
 import com.eurobuddha.atomix.eth.EthWallet;
 import com.eurobuddha.atomix.swap.MinimaHtlc;
 import com.eurobuddha.atomix.swap.Order;
+import com.eurobuddha.atomix.swap.PoolBuyJob;
+import com.eurobuddha.atomix.swap.PoolReview;
+import com.eurobuddha.atomix.swap.PoolQuoteMail;
+import com.eurobuddha.atomix.swap.PoolTestNetwork;
+import com.eurobuddha.atomix.swap.SharedPoolJournal;
+import com.eurobuddha.atomix.swap.SharedPoolTrade;
+import com.eurobuddha.atomix.swap.PoolDeployment;
+import com.eurobuddha.atomix.eth.EthHtlc;
 import com.eurobuddha.atomix.swap.OtcBook;
 import com.eurobuddha.atomix.swap.OtcController;
 import com.eurobuddha.atomix.swap.OtcDb;
@@ -128,7 +136,7 @@ public class MainActivity extends AppCompatActivity {
 
     private LazySodium ls;
     private NodeApi node;
-    private boolean paired = false;
+    private volatile boolean paired = false;
     private SharedPreferences prefs;
 
     private final EthWallet wallet = new EthWallet();
@@ -139,6 +147,7 @@ public class MainActivity extends AppCompatActivity {
     // identity + swap
     private CommsIdentity identity;
     private CryptoProvider crypto;
+    private volatile CryptoProvider poolCrypto;
     private MinimaHtlc minima;
     private String myMinimaPk;
     private SwapDb db;
@@ -151,11 +160,15 @@ public class MainActivity extends AppCompatActivity {
     private String orderStatus = null;
     private CommsScanner takeScanner;   // maker side: receives buyers' hashlock handshakes
     private int historyTab = 0;         // Activity sub-tab: 0 = my swaps, 1 = market
+    private ActivityResultLauncher<String[]> poolProfileLauncher;
+    private volatile SharedPoolTrade.Deployment nativePool;
+    private JSONObject nativePoolReceipt;
+    private boolean nativePoolBusy;
     private ActivityResultLauncher<String> csvLauncher;   // Activity → Export CSV (SAF CreateDocument; no FileProvider/permission)
     // ---- tabs ----
     private static final int TAB_SWAP = 0, TAB_WALLET = 1, TAB_ACTIVITY = 2, TAB_MARKET = 3, TAB_OTC = 4;
     private static final String[] TAB_LABELS = {"Swap", "Wallet", "Activity", "Market", "OTC"};
-    private int currentTab = TAB_SWAP;
+    private volatile int currentTab = TAB_SWAP;
     private final TextView[] tabPills = new TextView[5];
     private boolean swapSell = true;    // Swap tab direction: true = Sell mxUSDT, false = Buy mxUSDT
     private String otcSellDraft, otcBuyDraft;
@@ -259,6 +272,7 @@ public class MainActivity extends AppCompatActivity {
                 if (engine != null && prefs.getBoolean("auto_publish", false))
                     engine.maintainLadderCoins(!SWEEP_ACTIVE);   // replenish coins consumed by fills (rate-limited)
             }
+            if (paired && FOREGROUND && !SWEEP_ACTIVE) advancePoolBuy();
             refreshBalances(false);                 // keep balances current without a restart (read-only, always safe)
             if (currentTab == TAB_SWAP || currentTab == TAB_MARKET) scanOrderBook();   // refresh the LIVE book only
                                                     // while a book-rendering tab is open (Swap takes / Market depth)
@@ -302,6 +316,31 @@ public class MainActivity extends AppCompatActivity {
         csvLauncher = registerForActivityResult(new ActivityResultContracts.CreateDocument("text/csv"),
                 uri -> { if (uri != null) doExportCsv(uri); });
 
+        if(PoolTestNetwork.supported(this)){
+            io.execute(() -> {
+                try {
+                    nativePool = PoolTestNetwork.loadNative(this);
+                    ui.post(this::render);
+                } catch (Exception error) {
+                    ui.post(() -> toast("Could not open the private PandaPools profile."));
+                }
+            });
+            poolProfileLauncher=registerForActivityResult(new ActivityResultContracts.OpenDocument(),uri->{
+                if(uri==null)return;
+                io.execute(()->{
+                    try {
+                        SharedPoolTrade.Deployment selected = PoolTestNetwork.importProfile(this, uri);
+                        if (selected != null) nativePool = selected;
+                        ui.post(() -> {
+                            if (isDestroyed()) return;
+                            if (selected != null) nativePoolReceipt = null;
+                            toast("Private pool profile loaded");
+                            render();
+                        });
+                    }catch(Exception failed){ui.post(()->{if(!isDestroyed())toast(failed.getMessage());});}
+                });
+            });
+        }
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         pairingBanner = buildPairingBanner();
@@ -489,6 +528,7 @@ public class MainActivity extends AppCompatActivity {
         if (pegTickRef != null) ui.post(pegTickRef);   // MI-12: re-arm the peg-preview poll if its dialog is still open (the tick self-cancels if not)
         if (ccyPillRef != null) startCcyGlow(ccyPillRef);   // the pill survived the pause; re-arm exactly one animator on it
         checkForNewCompletion();   // a swap that completed while we were away → refresh + pulse on return
+        if (currentTab == TAB_MARKET && nativePool != null && paired) openSharedPool(false);
     }
 
     @Override protected void onPause() {
@@ -828,8 +868,12 @@ public class MainActivity extends AppCompatActivity {
         io.execute(() -> {
             try {
                 byte[] seed = ikm.startsWith("0x") ? Hex.from(ikm) : ikm.getBytes(StandardCharsets.UTF_8);
-                CommsIdentity id = CommsIdentity.fromSeed(ls, seed, TradingContext.active().hkdfContext);
-                ui.post(() -> { identity = id; crypto = new LocalEcCryptoProvider(ls, id); identityRequesting = false; SwapLog.d("fg comms identity ready"); render(); scanOrderBook(); scanOtc(); });
+                TradingContext market = TradingContext.active();
+                CommsIdentity id = CommsIdentity.fromSeed(ls, seed, market.hkdfContext);
+                CryptoProvider selected = new LocalEcCryptoProvider(ls, id);
+                CryptoProvider nativeMarket = market == TradingContext.MINIMA ? selected : new LocalEcCryptoProvider(ls,
+                        CommsIdentity.fromSeed(ls, seed, TradingContext.MINIMA.hkdfContext));
+                ui.post(() -> { identity = id; crypto = selected; poolCrypto = nativeMarket; identityRequesting = false; SwapLog.d("fg comms identity ready"); render(); scanOrderBook(); scanOtc(); });
             } catch (Exception e) {
                 ui.post(() -> { identityRequesting = false; toast("Identity error: " + e.getMessage()); });
             }
@@ -2172,6 +2216,7 @@ public class MainActivity extends AppCompatActivity {
         animateTab = true;   // cross-fade the new tab in (navigation only, not background refreshes)
         updateTabBarSelection();
         render();
+        if (t == TAB_MARKET && nativePool != null && paired) openSharedPool(false);
     }
 
     // ---- render dispatcher ----
@@ -2437,17 +2482,18 @@ public class MainActivity extends AppCompatActivity {
         header.addView(theme, tlp);
 
         col.addView(header);
-        marketHeader.addView(mainnetChip());
+        boolean privatePoolMarket = poolProfileLauncher != null && currentTab == TAB_MARKET;
+        marketHeader.addView(networkChip(privatePoolMarket ? "Test pools" : "Mainnet"));
         col.addView(marketHeader);
 
         TextView sub = new TextView(this);
-        sub.setText("v" + BuildConfig.VERSION_NAME + (chainBlock > 0 ? "  ·  block " + chainBlock : "") + "  ·  real funds");
+        sub.setText("v" + BuildConfig.VERSION_NAME + (chainBlock > 0 ? "  ·  block " + chainBlock : "")
+                + (privatePoolMarket ? "  ·  PandaPools uses private test funds" : "  ·  real funds"));
         sub.setTextColor(Design.DIM2()); sub.setTextSize(12f); sub.setTypeface(Design.sans()); sub.setPadding(0, dp(3), 0, dp(12));
         col.addView(sub);
     }
 
-    /** Small "live" chip: a filled dot + Mainnet, tinted with the soft accent. */
-    private View mainnetChip() {
+    private View networkChip(String label) {
         LinearLayout chip = new LinearLayout(this);
         chip.setOrientation(LinearLayout.HORIZONTAL);
         chip.setGravity(Gravity.CENTER_VERTICAL);
@@ -2460,7 +2506,7 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(6), dp(6)); dlp.rightMargin = dp(6);
         chip.addView(dot, dlp);
         TextView t = new TextView(this);
-        t.setText("Mainnet"); t.setTextColor(Design.TEXT()); t.setTextSize(11f); t.setTypeface(Design.sansBold());
+        t.setText(label); t.setTextColor(Design.TEXT()); t.setTextSize(11f); t.setTypeface(Design.sansBold());
         chip.addView(t);
         return chip;
     }
@@ -3421,6 +3467,43 @@ public class MainActivity extends AppCompatActivity {
         hint.setTextColor(Design.DIM()); hint.setTextSize(12.5f); hint.setTypeface(Design.sans()); hint.setPadding(0, dp(2), 0, dp(2));
         col.addView(hint);
 
+        if(poolProfileLauncher!=null){
+            TextView select=Design.pill(this,"Load private pool profile",Design.SURFACE2(),Design.TEXT());
+            select.setOnClickListener(v->poolProfileLauncher.launch(new String[]{"application/json","text/plain","application/octet-stream"}));
+            col.addView(select);
+        }
+        if (nativePool != null) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackground(Design.card(this, 16));
+            card.setPadding(dp(16), dp(12), dp(16), dp(12));
+            LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
+            layout.topMargin = dp(10);
+            col.addView(card, layout);
+            TextView title = new TextView(this);
+            title.setText("PandaPools · MINIMA / MXUSD");
+            title.setTextColor(Design.TEXT());
+            title.setTextSize(16);
+            title.setTypeface(Design.sansBold());
+            card.addView(title);
+            card.addView(dimNote("Private test funds"));
+            if (nativePoolReceipt != null) card.addView(dimNote(nativePoolStatus(nativePoolReceipt)));
+            TextView open = button(SharedPoolJournal.pending(nativePoolReceipt) ? "Check pool swap" : "Trade in PandaPools");
+            open.setEnabled(paired && !nativePoolBusy);
+            open.setOnClickListener(v -> openSharedPool(true));
+            card.addView(open);
+        }
+        if (poolCrypto != null && wallet.ready()) {
+            try {
+                JSONObject job=PoolBuyJob.latest(prefs,poolCrypto.identity(),wallet.address());
+                if(job!=null) {
+                    TextView progress=new TextView(this);
+                    progress.setText("PandaPools · "+job.getString("status")+"\n"+job.getString("pay")+(job.optBoolean("buy",true)?" USDT → ":" MINIMA → ")+job.getString("receive")+(job.optBoolean("buy",true)?" MINIMA":" USDT")
+                            +(job.has("wait")?"\n"+job.getString("wait"):""));
+                    progress.setTextColor(Design.TEXT());progress.setPadding(0,dp(10),0,dp(8));col.addView(progress);
+                }
+            } catch(Exception e){toast("Could not read the saved pool swap.");}
+        }
         PriceOracle.refreshAsync();   // keep the reference price current while the tab is watched (rate-limited)
         if (PriceOracle.mid() > 0) {
             TextView mexc = new TextView(this);
@@ -3449,6 +3532,10 @@ public class MainActivity extends AppCompatActivity {
             col.addView(empty);
         } else {
             orderLadder(col);
+            for (Order order : orderBook.values()) {
+                Order.Pair pool = order.confirmedPool();
+                if (pool != null) showPoolPrices(col, order, pool);
+            }
         }
 
         LinearLayout btns = new LinearLayout(this);
@@ -3474,6 +3561,384 @@ public class MainActivity extends AppCompatActivity {
             st.setTextSize(12.5f); st.setTypeface(Design.sans()); st.setPadding(dp(2), dp(10), dp(2), 0);
             col.addView(st);
         }
+    }
+
+    private static String nativePoolStatus(JSONObject receipt) {
+        switch (receipt.optString("state")) {
+            case "confirmed":
+                boolean buy = receipt.optBoolean("buy");
+                return "Confirmed on Minima\n" + receipt.optString("pay") + (buy ? " MXUSD → " : " MINIMA → ")
+                        + receipt.optString("receive") + (buy ? " MINIMA" : " MXUSD");
+            case "superseded":
+                return "The pool moved before your swap settled. Review a fresh quote.";
+            default:
+                return "Checking your saved swap on Minima";
+        }
+    }
+
+    private void openSharedPool(boolean interactive) {
+        SharedPoolTrade.Deployment selected = nativePool;
+        NodeApi link = node;
+        MinimaHtlc signer = minima;
+        if (selected == null || link == null || signer == null || nativePoolBusy) return;
+        com.eurobuddha.account.Account account = com.eurobuddha.account.Account.get(this, link);
+        if (account == null) {
+            if (interactive) toast("Open your Trading Account to use PandaPools.");
+            return;
+        }
+        java.util.function.BooleanSupplier active = () -> FOREGROUND && paired && link == node
+                && selected == nativePool && !isFinishing() && !isDestroyed() && !SWEEP_ACTIVE
+                && currentTab == TAB_MARKET && !IdentityWatch.halted()
+                && com.eurobuddha.account.Account.get(this, link) == account;
+        if (!interactive && !active.getAsBoolean()) return;
+        runSharedPool(active, () -> {
+            SharedPoolTrade trade = SharedPoolTrade.open(link, signer, active, selected);
+            SharedPoolJournal journal = trade.journal(prefs);
+            JSONObject status = trade.status(journal);
+            return () -> {
+                nativePoolReceipt = status;
+                if (!interactive) return;
+                if (SharedPoolJournal.pending(status)) {
+                    AlertDialog.Builder pending = dialog().setTitle("PandaPools").setMessage(nativePoolStatus(status))
+                            .setNegativeButton("Close", null);
+                    if (!status.has("seenAt")) {
+                        pending.setPositiveButton("Retry saved swap", (d, w) -> runSharedPool(active, () -> {
+                            trade.retry(journal);
+                            return () -> toast("Swap submitted. Check its confirmation in Market.");
+                        }));
+                    }
+                    pending.show();
+                } else if (Handover.active()) {
+                    toast("AtomiX is handing over to Dexicon.");
+                } else {
+                    sharedPoolForm(trade, journal, active);
+                }
+            };
+        });
+    }
+
+    private void sharedPoolForm(SharedPoolTrade trade, SharedPoolJournal journal,
+                                java.util.function.BooleanSupplier active) {
+        LinearLayout fields = new LinearLayout(this);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        fields.setPadding(dp(20), dp(12), dp(20), 0);
+        LinearLayout directions = new LinearLayout(this);
+        TextView buy = Design.pill(this, "Buy MINIMA", Design.SURFACE2(), Design.TEXT());
+        TextView sell = Design.pill(this, "Sell MINIMA", Design.SURFACE2(), Design.TEXT());
+        directions.addView(buy);
+        directions.addView(sell);
+        fields.addView(directions);
+        EditText amount = new EditText(this);
+        decimalInput(amount);
+        fields.addView(amount);
+        boolean[] buying = {true};
+        Runnable update = () -> {
+            buy.setEnabled(!buying[0]);
+            sell.setEnabled(buying[0]);
+            amount.setHint(buying[0] ? "Pay MXUSD" : "Pay MINIMA");
+        };
+        buy.setOnClickListener(v -> { buying[0] = true; update.run(); });
+        sell.setOnClickListener(v -> { buying[0] = false; update.run(); });
+        update.run();
+        dialog().setTitle("PandaPools").setView(fields).setNegativeButton("Cancel", null)
+                .setPositiveButton("Review", (d, w) -> {
+                    boolean direction = buying[0];
+                    String input = amount.getText().toString();
+                    runSharedPool(active, () -> {
+                        SharedPoolTrade.Quote quote = trade.preview(direction, input);
+                        SharedPoolTrade.Prepared row = trade.prepare(quote);
+                        if (row.unsignedHexChars > row.linkHexLimit) {
+                            trade.discard(row);
+                            throw new java.io.IOException("This swap is too large for the paired node. Update it or use a smaller amount.");
+                        }
+                        return () -> sharedPoolReview(trade, journal, active, row);
+                    });
+                }).show();
+    }
+
+    private void sharedPoolReview(SharedPoolTrade trade, SharedPoolJournal journal,
+                                  java.util.function.BooleanSupplier active, SharedPoolTrade.Prepared row) {
+        SharedPoolTrade.Quote quote = row.quote;
+        String payUnit = quote.buy ? " MXUSD" : " MINIMA";
+        String receiveUnit = quote.buy ? " MINIMA" : " MXUSD";
+        String shownPrice = SharedPoolTrade.plain(quote.price.round(new java.math.MathContext(4, RoundingMode.DOWN)));
+        String review = "Pay " + SharedPoolTrade.plain(quote.pay) + payUnit
+                + "\nReceive " + SharedPoolTrade.plain(quote.receive) + receiveUnit
+                + "\nPrice " + shownPrice + " MXUSD per MINIMA"
+                + "\nPool fee " + SharedPoolTrade.plain(quote.fee) + payUnit + " (0.5%)\nEthereum gas 0 ETH";
+        boolean[] approved = {false};
+        AlertDialog confirmation = dialog().setTitle("Confirm PandaPools swap").setMessage(review)
+                .setNegativeButton("Cancel", null).setPositiveButton("Swap", (d, w) -> {
+                    if (!active.getAsBoolean()) { toast("Wallet session changed. Review again."); return; }
+                    approved[0] = true;
+                    runSharedPool(active, () -> {
+                        JSONObject saved = trade.confirm(row, journal);
+                        return () -> {
+                            nativePoolReceipt = saved;
+                            toast("Check your swap confirmation in Market.");
+                        };
+                    });
+                }).create();
+        confirmation.setOnDismissListener(d -> {
+            if (!approved[0] && !io.isShutdown()) io.execute(() -> trade.discard(row));
+        });
+        confirmation.show();
+    }
+
+    @FunctionalInterface
+    private interface SharedPoolWork { Runnable run() throws Exception; }
+
+    private void runSharedPool(java.util.function.BooleanSupplier active, SharedPoolWork task) {
+        if (!active.getAsBoolean()) { toast("Connect your Minima Trading Account and review again."); return; }
+        if (nativePoolBusy || io.isShutdown()) return;
+        nativePoolBusy = true;
+        io.execute(() -> {
+            try {
+                Runnable result = task.run();
+                ui.post(() -> {
+                    nativePoolBusy = false;
+                    if (active.getAsBoolean()) result.run();
+                    render();
+                });
+            } catch (Exception error) {
+                ui.post(() -> {
+                    nativePoolBusy = false;
+                    if (active.getAsBoolean()) toast(error.getMessage() == null ? "PandaPools is unavailable." : error.getMessage());
+                    render();
+                });
+            }
+        });
+    }
+
+    private void showPoolPrices(LinearLayout col, Order order, Order.Pair pool) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Design.card(this, 16));
+        card.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
+        layout.topMargin = dp(10);
+        col.addView(card, layout);
+
+        String address = order.ethAddress;
+        TextView name = new TextView(this);
+        name.setText("PandaPools");
+        name.setTypeface(Design.sansBold());
+        name.setTextColor(Design.TEXT());
+        name.setTextSize(16f);
+        card.addView(name);
+        if (!pool.asks.isEmpty()) card.addView(kv("Buy · USDT per MINIMA", poolPrice(pool.asks.get(0))));
+        if (!pool.bids.isEmpty()) card.addView(kv("Sell · USDT per MINIMA", poolPrice(pool.bids.get(0))));
+        card.addView(dimNote("Indicative prices. The trader pays Ethereum gas in either direction."));
+        if (order.poolSnapshot() != null) {
+            TextView review = button("Review pool trade");
+            review.setOnClickListener(v -> reviewPoolTrade(order, pool));
+            card.addView(review);
+            if (crypto != null && wallet.ready()) {
+                String saved=prefs.getString(PoolQuoteMail.key(crypto.identity(),wallet.address()), "");
+                if (!saved.isEmpty()) {
+                    try {
+                        JSONObject pending=new JSONObject(saved);
+                        if (order.commsPublicId.equalsIgnoreCase(pending.getString("to"))) {
+                            TextView status=button("Check my firm quote");
+                            status.setOnClickListener(v -> checkPoolFirm(pending));
+                            card.addView(status);
+                        }
+                    } catch (Exception unreadable) { card.addView(dimNote("Could not read the saved pool request.")); }
+                }
+            }
+        } else {
+            card.setOnClickListener(v -> showInfo("PandaPools market", "Ethereum pool contract\n" + address
+                    + "\n\nMinima maker key\n" + order.minimaPublicKey));
+        }
+    }
+
+    private void advancePoolBuy(){
+        CryptoProvider channel=poolCrypto;
+        org.web3j.crypto.Credentials owner=wallet.creds();
+        if(channel==null || owner==null)return;
+        PoolBuyJob.advance(this,prefs,node,minima,owner,channel,
+                ()->FOREGROUND && !SWEEP_ACTIVE && paired && !isDestroyed() && channel==poolCrypto && owner==wallet.creds(),
+                ()->ui.post(()->{if(FOREGROUND && !isDestroyed() && currentTab==TAB_MARKET)render();}));
+    }
+
+    private void checkPoolFirm(JSONObject pending) {
+        final CryptoProvider channel=crypto;
+        final ManualSendContext context=new ManualSendContext();
+        try {
+            final PoolTestNetwork network=PoolTestNetwork.load(this);
+            final EthRpc poolRpc=network==null?context.connection:network.rpc;
+            node.cmd(PoolQuoteMail.query(pending),new NodeApi.Cb() {
+                @Override public void onError(String m) { if(context.current()) toast(m); }
+                @Override public void onResult(JSONObject reply) {
+                    if(!context.current() || crypto!=channel) return;
+                    JSONArray coins=reply.optJSONArray("response");
+                    if(coins==null || !reply.optBoolean("status")) {toast("Could not read the firm quote.");return;}
+                    runManual(context,()->{
+                        try {
+                            long now=PoolQuoteMail.time(poolRpc);
+                            String signature=PoolQuoteMail.confirm(prefs,pending,coins,channel,now);
+                            String status=signature==null?"Waiting for the maker’s signed reply.":PoolQuoteMail.confirmedFees(pending,signature,now);
+                            JSONObject request=pending.getJSONObject("request");
+                            boolean buy=request.getJSONObject("terms").getJSONObject("message").getBoolean("buy");
+                            String digest=pending.getString("digest");
+                            String review=status;
+                            if(signature!=null && network!=null){
+                                PoolReview quote=PoolReview.fromRequest(request);
+                                String payUnit=buy?" USDT":" MINIMA",receiveUnit=buy?" MINIMA":" USDT";
+                                review="Pay "+request.getString("pay")+payUnit+"\nReceive "+PoolReview.plain(quote.receive)+receiveUnit+"\n"
+                                        +PoolReview.plain(quote.price.round(new java.math.MathContext(4,RoundingMode.DOWN)))+" USDT per MINIMA\n"
+                                        +"Pool fee "+PoolReview.plain(quote.fee)+payUnit+"\n\n"+status;
+                            }
+                            final String confirmation=review;
+                            ui.post(()->{
+                                if(!context.current() || channel!=crypto)return;
+                                if(signature==null || network==null){showInfo("PandaPools",status);return;}
+                                dialog().setTitle("Confirm PandaPools swap").setMessage(confirmation).setNegativeButton("Cancel",null)
+                                        .setPositiveButton("Swap",(button,which)->runManual(context,()->{
+                                            try{
+                                                new PoolBuyJob(prefs,network,node,minima,context.owner,channel.identity(),channel,
+                                                        ()->context.current() && crypto==channel && !IdentityWatch.halted()).confirm(digest,MainActivity.this);
+                                                ui.post(()->{if(context.current()){render();advancePoolBuy();}});
+                                            }catch(Exception e){ui.post(()->{if(context.current())toast(e.getMessage());});}
+                                        })).show();
+                            });
+                        } catch(Exception e){ui.post(()->{if(context.current())toast(e.getMessage());});}
+                    });
+                }
+            });
+        } catch(Exception e){toast(e.getMessage());}
+    }
+
+    private void reviewPoolTrade(Order order, Order.Pair pair) {
+        if (!wallet.ready()) { toast("Open your trading wallet to review this pool."); return; }
+        PoolReview.Snapshot reserves = order.poolSnapshot();
+        if (reserves == null) { toast("Refresh the pool listing."); return; }
+        ManualSendContext context = new ManualSendContext();
+        final CryptoProvider channel=crypto;
+        final String nativeKey=myMinimaPk;
+        if(channel==null || nativeKey==null) {toast("Connect the MINIMA wallet first.");return;}
+        final PoolTestNetwork testNet;
+        try {testNet=PoolTestNetwork.load(this);}catch(Exception e){toast(e.getMessage());return;}
+        final EthRpc poolRpc=testNet==null?context.connection:testNet.rpc;
+        final PoolQuoteMail[] reviewed={null};
+        final java.util.concurrent.atomic.AtomicInteger revision=new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.function.BooleanSupplier current=()->context.current() && channel==crypto && nativeKey.equals(myMinimaPk)
+                && TradingContext.active()==TradingContext.MINIMA;
+        boolean[] buy = {!pair.asks.isEmpty()};
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), 0);
+        LinearLayout directions = new LinearLayout(this);
+        TextView buyButton = Design.pill(this, "Buy MINIMA", Design.SURFACE2(), Design.TEXT());
+        TextView sellButton = Design.pill(this, "Sell MINIMA", Design.SURFACE2(), Design.TEXT());
+        directions.addView(buyButton); directions.addView(sellButton); box.addView(directions);
+        EditText pay = new EditText(this); decimalInput(pay); box.addView(pay);
+        TextView output = dimNote(""), cost = dimNote("");
+        box.addView(output); box.addView(cost);
+        TextView requestButton=button("Request firm quote"); box.addView(requestButton);
+        Runnable update = () -> {
+            revision.incrementAndGet(); reviewed[0]=null; requestButton.setVisibility(View.GONE);
+            buyButton.setEnabled(!pair.asks.isEmpty() && !buy[0]);
+            sellButton.setEnabled(!pair.bids.isEmpty() && buy[0]);
+            pay.setHint(buy[0] ? "Pay USDT" : "Pay MINIMA"); cost.setText("");
+            String input = pay.getText().toString();
+            if (input.isEmpty()) { output.setText(""); return; }
+            try {
+                PoolReview quote = new PoolReview(reserves, buy[0], input);
+                output.setText("You receive " + PoolReview.plain(quote.receive) + (buy[0] ? " MINIMA" : " USDT")
+                        + "\n" + PoolReview.plain(quote.price.round(new java.math.MathContext(4, RoundingMode.DOWN))) + " USDT per MINIMA"
+                        + "\nPool fee " + PoolReview.plain(quote.fee) + (buy[0] ? " USDT" : " MINIMA"));
+            } catch (RuntimeException e) { output.setText(e.getMessage()); }
+        };
+        buyButton.setOnClickListener(v -> { buy[0] = true; update.run(); });
+        sellButton.setOnClickListener(v -> { buy[0] = false; update.run(); });
+        pay.addTextChangedListener(onChange(update)); update.run();
+        AlertDialog sheet = dialog().setTitle("PandaPools").setView(box)
+                .setPositiveButton("Review ETH fees", null).setNegativeButton("Close", null).create();
+        sheet.setOnDismissListener(d -> context.cancel());
+        sheet.show();
+        requestButton.setOnClickListener(v->{
+            PoolQuoteMail offer=reviewed[0];
+            if(offer==null || !current.getAsBoolean() || !orderBook.containsValue(order)) {cost.setText("Refresh the pool quote.");return;}
+            int approved=revision.get();
+            requestButton.setVisibility(View.GONE);
+            runManual(context,()->{
+                try {
+                    offer.submit(poolRpc,context.owner,channel,node,prefs,()->current.getAsBoolean() && approved==revision.get(),
+                            new CommsTransport.SendCb(){
+                        @Override public void onSent(String tx){ui.post(()->{if(context.current()){
+                            sheet.dismiss();showInfo("PandaPools","Firm quote requested. Check its status on the pool card.");render();}});}
+                        @Override public void onFailed(String reason){ui.post(()->{if(context.current())cost.setText(reason);});}
+                    });
+                } catch(Exception e){ui.post(()->{if(context.current())cost.setText(e.getMessage());});}
+            });
+        });
+        sheet.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            final boolean buying = buy[0];
+            final int request = revision.incrementAndGet(); reviewed[0]=null; requestButton.setVisibility(View.GONE);
+            final String typed=pay.getText().toString();
+            if (!orderBook.containsValue(order) || !context.current()) { cost.setText("Refresh the pool listing."); return; }
+            final PoolReview quote;
+            try { quote = new PoolReview(reserves, buying, typed); }
+            catch (RuntimeException e) { cost.setText(e.getMessage()); return; }
+            cost.setText("Checking Ethereum fees…");
+            node.cmd("txpow block:1", new NodeApi.Cb() {
+                @Override public void onError(String reason) {
+                    if (current.getAsBoolean() && revision.get() == request) cost.setText("Could not verify the Minima network.");
+                }
+                @Override public void onResult(JSONObject reply) {
+                    if (!current.getAsBoolean() || revision.get() != request) return;
+                    JSONObject block = reply.optJSONObject("response");
+                    if (!reply.optBoolean("status") || block==null || !block.optString("txpowid").matches("0x[0-9a-fA-F]{64}")) {
+                        cost.setText("Your paired Minima node could not verify block 1. " + reply.optString("error","Check node sync and retry."));return;
+                    }
+                    if (!reserves.genesis.equalsIgnoreCase(block.optString("txpowid"))) {
+                        cost.setText("The paired Minima node and this pool have different genesis blocks.");return;
+                    }
+                    if (testNet==null && PoolTestNetwork.supported(MainActivity.this) && "31337".equals(reserves.chain)){
+                        cost.setText("Load the operator’s private pool profile in Market, then review the trade again.");return;
+                    }
+                    if (testNet!=null ? !testNet.matches(reserves) : !Long.toString(context.network.chainId).equals(reserves.chain)
+                            || !context.network.htlc.equalsIgnoreCase(reserves.vault) || !context.token.address.equalsIgnoreCase(reserves.token)){
+                        cost.setText("The selected Ethereum network or settlement contracts differ from this pool.");return;
+                    }
+                    runManual(context, () -> {
+                        String result;
+                        PoolQuoteMail ready=null;
+                        try {
+                            EthRpc connection=poolRpc;
+                            PoolDeployment admitted=testNet==null?null:PoolDeployment.verify(connection::call,testNet.pins,
+                                    block.getString("txpowid"),order.ethAddress,reserves.creationTx);
+                            BigInteger chain = EthRpc.transactionCount(connection.call("eth_chainId", new JSONArray()));
+                            if (!chain.toString().equals(reserves.chain)) throw new IllegalArgumentException("Ethereum network changed.");
+                            JSONObject latest = (JSONObject) connection.call("eth_getBlockByNumber", new JSONArray().put("latest").put(false));
+                            BigInteger base = EthRpc.transactionCount(latest.get("baseFeePerGas"));
+                            BigInteger allowance = buying ? EthHtlc.allowance(connection,context.owner.getAddress(),reserves.token,reserves.vault) : BigInteger.ZERO;
+                            PoolReview.Gas gas = new PoolReview.Gas(buying, allowance, quote.usdtAtoms, base);
+                            BigInteger balance = connection.getBalance(context.owner.getAddress());
+                            result = "You pay all Ethereum gas\nEstimated " + PoolReview.eth(gas.estimated)
+                                    + " ETH\nMaximum " + PoolReview.eth(gas.maximum) + " ETH\nIncludes "
+                                    + PoolReview.eth(gas.recovery) + " ETH for a claim or refund. Unused ETH comes back to you.";
+                            if (balance.compareTo(gas.maximum) < 0) result += "\nYour ETH balance is below the maximum.";
+                            else ready=new PoolQuoteMail(connection,order,reserves,quote,gas,buying,typed,nativeKey,
+                                    context.owner.getAddress(),EthRpc.transactionCount(latest.get("timestamp")).longValueExact());
+                            if(ready!=null && admitted!=null && !admitted.owner.equalsIgnoreCase(ready.owner))throw new IllegalStateException("Pool beneficiary changed after verification.");
+                        } catch (Exception e) { ready=null; result = "Could not verify the Ethereum fee budget. " + e.getMessage(); }
+                        final String message = result;
+                        final PoolQuoteMail offer=ready;
+                        ui.post(() -> { if (current.getAsBoolean() && revision.get() == request) {
+                            cost.setText(message);reviewed[0]=offer;
+                            requestButton.setVisibility(offer==null?View.GONE:View.VISIBLE);
+                        }});
+                    });
+                }
+            });
+        });
+    }
+
+    private static String poolPrice(Order.Level level) {
+        return java.math.BigDecimal.valueOf(level.price)
+                .round(new java.math.MathContext(4, RoundingMode.DOWN)).stripTrailingZeros().toPlainString();
     }
 
     private void showInfo(String title, String body) {

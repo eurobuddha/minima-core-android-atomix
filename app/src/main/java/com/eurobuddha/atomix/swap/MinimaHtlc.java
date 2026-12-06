@@ -387,10 +387,23 @@ public final class MinimaHtlc {
                               String reqToken, String receiverPubkey, String ownerEthKey, String hashlock,
                               int timelockBlock, String otc, java.util.function.BooleanSupplier authorized,
                               boolean htlc13, PostCb cb) {
-        final String token = activeToken;
+        buildLock(coinids,totalSelected,amount,requestAmount,reqToken,receiverPubkey,ownerEthKey,hashlock,timelockBlock,
+                otc,authorized,htlc13,null,cb);
+    }
+
+    /** Private pool sales export and journal this signed builder row before broadcasting. */
+    void preparePoolSale(List<String> inputs,String total,String amount,String requested,String usdt,String maker,
+                         String trader,String hash,int height,String change,java.util.function.BooleanSupplier active,PostCb ready){
+        if(change==null || !change.matches("0x[0-9a-fA-F]{64}")){ready.err("Invalid native change address");return;}
+        buildLock(inputs,total,amount,requested,usdt,maker,trader,hash,height,"FALSE",active,true,change,ready);
+    }
+    private void buildLock(List<String> coinids,String totalSelected,String amount,String requestAmount,
+                           String reqToken,String receiverPubkey,String ownerEthKey,String hashlock,int timelockBlock,
+                           String otc,java.util.function.BooleanSupplier authorized,boolean htlc13,String poolChange,PostCb cb){
+        final String token = poolChange==null?activeToken:MINIMA_TOKENID;
         final String htlcAddress = htlc13 ? HTLC_ADDRESS_V13 : HTLC_ADDRESS;
         final java.util.function.BooleanSupplier current = authorized == null ? null
-                : () -> token.equals(activeToken) && authorized.getAsBoolean();
+                : () -> (poolChange!=null || token.equals(activeToken)) && authorized.getAsBoolean();
         if (!ready()) { cb.err("Minima wallet not ready"); return; }
         if (coinids == null || coinids.isEmpty()) { cb.err("no coins to lock"); return; }
         // MA-19: reject non-hex/non-decimal before building any txn command (receiverPubkey can come from an
@@ -405,12 +418,16 @@ public final class MinimaHtlc {
         if (!isHex(reqToken) && !"minima".equalsIgnoreCase(reqToken.trim())) { cb.err("lock: bad request token"); return; }
         if (!isDecimal(requestAmount)) { cb.err("lock: non-decimal request amount"); return; }
         for (String cid : coinids) if (!isHex(cid)) { cb.err("lock: non-hex coinid"); return; }
-        amount = maybeGrain(amount);                     // active-currency trade grain — the change output below follows from it
+        if(poolChange==null)amount = maybeGrain(amount); // active-currency trade grain — the change output below follows from it
         String change = subtract(totalSelected, amount);
         if (!isDecimal(amount)) { cb.err("lock: non-decimal amount"); return; }
         if (positive(change) && !isDecimal(change)) { cb.err("lock: non-decimal change"); return; }
         final String lockAmount = amount;
-        receiverAddress(receiverPubkey, receiverAddr -> changeAddress(change, changeAddr -> {
+        Consumer<Consumer<String>> selectChange=done->{
+            if(poolChange!=null)done.accept(positive(change)?poolChange:null);
+            else changeAddress(change,done,cb::err);
+        };
+        receiverAddress(receiverPubkey, receiverAddr -> selectChange.accept(changeAddr -> {
         String id = txnId();
         List<String> seq = new ArrayList<>();
         seq.add("txncreate id:" + id);
@@ -431,11 +448,15 @@ public final class MinimaHtlc {
         // Split the broadcast (txnpost) from the build: a build failure PROVABLY didn't broadcast (caller may
         // retry); a txnpost failure MAY have broadcast with a lost response, so it's tagged "POSTED:" and the
         // caller must NOT retry (the mxUSDT leg has no on-chain hash-uniqueness → a retry would double-lock).
+        if(poolChange!=null){
+            runSeq(seq,current,built->cb.ok(id),error->{deleteTxn(id);cb.err(error);});
+            return;
+        }
         runSeq(seq, current, built -> cmd("txnpost id:" + id + " mine:true txndelete:true", current,
                 posted -> cb.ok(txpowOf(posted)),
                 e -> { deleteTxn(id); cb.err(NodeApi.ERR_COMMAND_CHANGED.equals(e) ? e : "POSTED:" + e); }),
             e -> { deleteTxn(id); cb.err(e); });
-        }, cb::err));
+        }));
     }
 
     /** 0.2.54 (review of 0.2.53): where a pinned lock's change goes — the wallet's OWN address, read now through
@@ -638,6 +659,9 @@ public final class MinimaHtlc {
 
     /** coin = the HTLC coin JSON (needs coinid, tokenid, amount, state[]). I am the receiver (state[4]). */
     public void claim(JSONObject coin, String hash, String secret, PostCb cb) {
+        claim(coin,hash,secret,myAddress,null,cb);
+    }
+    void claim(JSONObject coin,String hash,String secret,String payoutAddress,java.util.function.BooleanSupplier authorized,PostCb cb) {
         if (!ready()) { cb.err("Minima wallet not ready"); return; }
         String coinid = coin.optString("coinid", "");
         if (coinid.isEmpty()) { cb.err("claim: coin has no coinid"); return; }   // fail safe — never build a spend with an empty input
@@ -663,7 +687,7 @@ public final class MinimaHtlc {
         // skip the change output for a dust-only lock (amount == 0.0001 → change == 0). storestate:false: only output 0 (the
         // notify) must keep the state (VERIFYOUT ... TRUE); the coin paid to me must be a PLAIN wallet coin, or a wallet that
         // spends only stateless coins (PandaPools, PandaDEX) cannot use what this swap delivered (owner, 4 Nov 2026).
-        if (positive(change)) seq.add("txnoutput id:" + id + " tokenid:" + tokenid + " amount:" + change + " address:" + myAddress + " storestate:false");
+        if (positive(change)) seq.add("txnoutput id:" + id + " tokenid:" + tokenid + " amount:" + change + " address:" + payoutAddress + " storestate:false");
         seq.add("txnstate id:" + id + " port:100 value:" + secret);
         seq.add("txnstate id:" + id + " port:101 value:" + hash);
         seq.add("txnstate id:" + id + " port:102 value:[" + owner + "]");
@@ -672,12 +696,13 @@ public final class MinimaHtlc {
         seq.add("txnsign id:" + id + " publickey:" + receiver);
         addValidation(seq, id);
         seq.add("txnpost id:" + id + " mine:true txndelete:true");
-        runSeq(seq, last -> cb.ok(txpowOf(last)), e -> { deleteTxn(id); cb.err(e); });
+        runSeq(seq, authorized, last -> cb.ok(txpowOf(last)), e -> { deleteTxn(id); cb.err(e); });
     }
 
     // ---- REFUND: owner reclaims after the timelock ----
 
-    public void refund(JSONObject coin, PostCb cb) {
+    public void refund(JSONObject coin, PostCb cb) { refund(coin,myAddress,null,cb); }
+    void refund(JSONObject coin,String address,java.util.function.BooleanSupplier active,PostCb cb) {
         if (!ready()) { cb.err("Minima wallet not ready"); return; }
         String coinid = coin.optString("coinid", "");
         if (coinid.isEmpty()) { cb.err("refund: coin has no coinid"); return; }   // fail safe — never build a spend with an empty input
@@ -695,12 +720,12 @@ public final class MinimaHtlc {
         List<String> seq = new ArrayList<>();
         seq.add("txncreate id:" + id);
         seq.add("txninput id:" + id + " coinid:" + coinid);
-        seq.add("txnoutput id:" + id + " tokenid:" + tokenid + " amount:" + amount + " address:" + myAddress + " storestate:false");   // a plain wallet coin back
+        seq.add("txnoutput id:" + id + " tokenid:" + tokenid + " amount:" + amount + " address:" + address + " storestate:false");   // a plain wallet coin back
         // sign with the coin's owner key (SIGNEDBY(owner)) — one of my 64 defaults, whichever locked it.
         seq.add("txnsign id:" + id + " publickey:" + owner);
         addValidation(seq, id);
         seq.add("txnpost id:" + id + " mine:true txndelete:true");
-        runSeq(seq, last -> cb.ok(txpowOf(last)), e -> { deleteTxn(id); cb.err(e); });
+        runSeq(seq, active, last -> cb.ok(txpowOf(last)), e -> { deleteTxn(id); cb.err(e); });
     }
 
     /**
@@ -881,6 +906,15 @@ public final class MinimaHtlc {
     /** A single node command that SIGNS on the node ({@code send} or {@code consolidate}) — gated through {@link
      *  com.eurobuddha.comms.SignGate} exactly like a multi-step txnsign sequence, so a lock/split can never
      *  sign a one-time key leaf concurrently with an autonomous claim/refund (M1). */
+    void signSharedPoolRow(String id, String pubkey, java.util.function.BooleanSupplier authorized, PostCb callback) {
+        if (!id.matches("shared_[0-9a-f]{32}") || !pubkey.matches("0x[0-9a-fA-F]{64}")) {
+            callback.err("Invalid shared-pool signing request.");
+            return;
+        }
+        runSeq(java.util.Collections.singletonList("txnsign id:" + id + " publickey:" + pubkey),
+                authorized, result -> callback.ok(id), callback::err);
+    }
+
     private void runSigned(String sendCmd, Consumer<JSONObject> ok, Consumer<String> err) {
         runSeq(java.util.Collections.singletonList(sendCmd), ok, err);
     }

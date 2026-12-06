@@ -64,7 +64,7 @@ public final class AtomixAccount {
     public static String openSwaps(Context c) {
         try {
             List<String> open = Handover.inFlight(new SwapDb(c.getApplicationContext()), new OtcDb(c.getApplicationContext()).allDeals(),
-                    com.eurobuddha.atomix.swap.SwapEngine.initiatorStarting());
+                    com.eurobuddha.atomix.swap.SwapEngine.initiatorStarting(), c.getSharedPreferences("atomix", Context.MODE_PRIVATE));
             return open.isEmpty() ? null : open.size() + (open.size() == 1 ? " swap or deal" : " swaps or deals") + " in flight";
         } catch (RuntimeException unreadable) { return "swap history unreadable"; }
     }
@@ -75,7 +75,7 @@ public final class AtomixAccount {
         try {
             StringBuilder b = new StringBuilder();
             List<String> open = Handover.inFlight(new SwapDb(c.getApplicationContext()), new OtcDb(c.getApplicationContext()).allDeals(),
-                    com.eurobuddha.atomix.swap.SwapEngine.initiatorStarting());
+                    com.eurobuddha.atomix.swap.SwapEngine.initiatorStarting(), c.getSharedPreferences("atomix", Context.MODE_PRIVATE));
             if (!open.isEmpty()) b.append(open.size()).append(open.size() == 1 ? " swap or deal" : " swaps or deals").append(" in flight");
             // a market or OTC offer still published under the node identity: takers would lock against a key AtomiX no
             // longer answers for (they refund at the timelock, but never strand them) — withdraw it first

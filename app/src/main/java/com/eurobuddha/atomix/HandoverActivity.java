@@ -88,7 +88,7 @@ public class HandoverActivity extends Activity {
     }
 
     private List<String> swapBlockers() {
-        return Handover.inFlight(db, otcDb.allDeals(), com.eurobuddha.atomix.swap.SwapEngine.initiatorStarting());
+        return Handover.inFlight(db, otcDb.allDeals(), com.eurobuddha.atomix.swap.SwapEngine.initiatorStarting(), prefs);
     }
 
     private void render() {

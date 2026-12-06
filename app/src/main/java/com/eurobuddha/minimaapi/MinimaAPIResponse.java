@@ -10,6 +10,16 @@ import java.nio.charset.StandardCharsets;
 public final class MinimaAPIResponse {
     public static final int MAX_BYTES = 4 * 1024 * 1024;
     private MinimaAPIResponse() { }
+
+    static int verifiedCommandLimit(JSONObject registration) {
+        if (!Boolean.TRUE.equals(registration.opt("status"))
+                || !Boolean.TRUE.equals(registration.opt("enabled"))
+                || !Boolean.TRUE.equals(registration.opt("verified"))
+                || !Boolean.TRUE.equals(registration.opt("fileResponses"))) return 0;
+        Object maximum = registration.opt("maxCommandChars");
+        if (!(maximum instanceof Integer) || (Integer) maximum <= 0) return 0;
+        return (Integer) maximum;
+    }
     public static String read(InputStream in) throws IOException {
         try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[8192]; int n, count = 0;

@@ -88,6 +88,13 @@ public final class Handover {
     /** Check 1: every swap or OTC deal that is not finished, in EITHER currency, plus an initiator start the engine
      *  has not yet written ({@code starting}, from SwapEngine.initiatorStarting). Deliberately no time window and no
      *  "dismissed" exemption — a hidden or long-expired leg can still hold a refund. Identifiers in full. */
+    public static List<String> inFlight(SwapDb db, List<OtcDb.Deal> deals, boolean starting, SharedPreferences prefs) {
+        List<String> open = inFlight(db, deals, starting);
+        open.addAll(com.eurobuddha.atomix.swap.PoolBuyJob.unfinished(prefs));
+        open.addAll(com.eurobuddha.atomix.swap.SharedPoolJournal.unfinished(prefs));
+        return open;
+    }
+
     public static List<String> inFlight(SwapDb db, List<OtcDb.Deal> deals, boolean starting) {
         return inFlight(db, deals, starting, System.currentTimeMillis());
     }
