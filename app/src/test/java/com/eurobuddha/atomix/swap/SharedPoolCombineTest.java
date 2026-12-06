@@ -35,6 +35,7 @@ public final class SharedPoolCombineTest {
         return new JSONObject().put("coinid", id).put("address", address(CUSTODY)).put("tokenid", TOKEN).put("tokenamount", amount).put("state", state);
     }
 
+    static final int[] LINK = {132096};
     static SharedPoolTrade trade(int version, JSONArray claims, List<String> sent, int exportChars) throws Exception {
         return new SharedPoolTrade(command -> {
             sent.add(command);
@@ -42,7 +43,13 @@ public final class SharedPoolCombineTest {
             if (command.equals("txpow block:1")) return new JSONObject().put("txpowid", GENESIS);
             if (command.startsWith("scripts address:")) return new JSONObject().put("simple", true).put("publickey", KEY);
             if (command.startsWith("coins tokenid:")) return claims;
-            if (command.startsWith("txnexport ")) return new JSONObject().put("data", "0x" + "0".repeat(exportChars - 2)).put("maxLinkHex", 132096)
+            if (command.startsWith("coins coinid:")) {
+                JSONArray found = new JSONArray();
+                for (int i = 0; i < claims.length(); i++)
+                    if (claims.getJSONObject(i).getString("coinid").equalsIgnoreCase(command.substring(13, 79))) found.put(claims.getJSONObject(i));
+                return found;
+            }
+            if (command.startsWith("txnexport ")) return new JSONObject().put("data", "0x" + "0".repeat(exportChars - 2)).put("maxLinkHex", LINK[0])
                     .put("txn", new JSONObject().put("transaction", new JSONObject().put("transactionid", word(0x99))
                             .put("outputs", new JSONArray().put(new JSONObject().put("coinid", word(0x98))))));
             return new JSONObject();
@@ -100,5 +107,31 @@ public final class SharedPoolCombineTest {
         SharedPoolTrade under = trade(3, two, new ArrayList<>(), 114688), over = trade(3, two, new ArrayList<>(), 114690);
         assertTrue(under.prepare(under.previewCombine()).fits());
         assertFalse(over.prepare(over.previewCombine()).fits());
+        // The signed row also has to cross the node link, so the same allowance applies to a smaller link.
+        LINK[0] = 40000;
+        try {
+            SharedPoolTrade small = trade(3, two, new ArrayList<>(), 23616), large = trade(3, two, new ArrayList<>(), 23618);
+            assertTrue(small.prepare(small.previewCombine()).fits());
+            assertFalse(large.prepare(large.previewCombine()).fits());
+        } finally { LINK[0] = 132096; }
+    }
+
+    @Test public void aSmallerCombineTakesFewerOfTheLargestClaimsAndASubmittedRowWatchesAllOfThem() throws Exception {
+        JSONArray claims = new JSONArray();
+        String[] ids = new String[6];
+        for (int i = 1; i <= 5; i++) { ids[i] = child(word(0x500 + i), 1); claims.put(claim(ids[i], word(0x500 + i), String.valueOf(i), KEY, null)); }
+        List<String> sent = new ArrayList<>();
+        SharedPoolTrade trade = trade(3, claims, sent, 40000);
+        SharedPoolTrade.Quote quote = trade.previewCombine(2);
+        assertEquals(2, quote.claims);
+        assertEquals("9", SharedPoolTrade.plain(quote.pay));
+        SharedPoolTrade.Prepared row = trade.prepare(quote);
+        // With no signer the submit stops after its availability check, which must ask the node about every claim spent.
+        sent.clear();
+        try { trade.submit(row, signed -> fail()); fail(); } catch (IllegalArgumentException expected) {}
+        List<String> checked = new ArrayList<>();
+        for (String command : sent) if (command.startsWith("coins coinid:")) checked.add(command.substring(13, 79));
+        assertEquals(List.of(ids[5], ids[4]), checked);
+        assertTrue("the prepared row is deleted even after a refusal", sent.get(sent.size() - 1).startsWith("txndelete id:"));
     }
 }

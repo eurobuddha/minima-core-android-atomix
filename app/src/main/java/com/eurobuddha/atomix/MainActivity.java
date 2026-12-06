@@ -3647,23 +3647,29 @@ public class MainActivity extends AppCompatActivity {
                 .setPositiveButton("Review", (d, w) -> {
                     boolean direction = buying[0];
                     String input = amount.getText().toString();
+                    SharedPoolTrade.Prepared[] held = {null};
                     runSharedPool(active, () -> {
                         SharedPoolTrade.Quote quote = trade.preview(direction, input);
                         SharedPoolTrade.Prepared row = trade.prepare(quote);
                         if (!row.fits()) {
                             trade.discard(row);
                             String tooLarge = "This swap is too large for the paired node. Update it or use a smaller amount.";
-                            if (!direction || !trade.canCombine()) throw new java.io.IOException(tooLarge);
-                            // Too many small claims for one transaction. Offer to combine them first.
-                            SharedPoolTrade.Prepared joined = trade.prepare(trade.previewCombine());
-                            if (!joined.fits()) {
+                            // Combining only helps a buy funded by several claims.
+                            if (!direction || quote.fundingCount < 2 || !trade.canCombine()) throw new java.io.IOException(tooLarge);
+                            // Too many small claims for one transaction. Offer to combine them first, fewer if eight do not fit.
+                            for (int claims = 8; claims >= 2; claims /= 2) {
+                                SharedPoolTrade.Prepared joined = trade.prepare(trade.previewCombine(claims));
+                                if (joined.fits()) {
+                                    held[0] = joined;
+                                    return () -> sharedPoolReview(trade, journal, active, joined);
+                                }
                                 trade.discard(joined);
-                                throw new java.io.IOException(tooLarge);
                             }
-                            return () -> sharedPoolReview(trade, journal, active, joined);
+                            throw new java.io.IOException(tooLarge);
                         }
+                        held[0] = row;
                         return () -> sharedPoolReview(trade, journal, active, row);
-                    });
+                    }, () -> trade.discard(held[0]));
                 }).show();
     }
 
@@ -3702,7 +3708,10 @@ public class MainActivity extends AppCompatActivity {
     @FunctionalInterface
     private interface SharedPoolWork { Runnable run() throws Exception; }
 
-    private void runSharedPool(java.util.function.BooleanSupplier active, SharedPoolWork task) {
+    private void runSharedPool(java.util.function.BooleanSupplier active, SharedPoolWork task) { runSharedPool(active, task, null); }
+
+    /** abandoned runs off the main thread when the session changed before the result could be shown, to delete a prepared row. */
+    private void runSharedPool(java.util.function.BooleanSupplier active, SharedPoolWork task, Runnable abandoned) {
         if (!active.getAsBoolean()) { toast("Connect your Minima Trading Account and review again."); return; }
         if (nativePoolBusy || io.isShutdown()) return;
         nativePoolBusy = true;
@@ -3712,6 +3721,7 @@ public class MainActivity extends AppCompatActivity {
                 ui.post(() -> {
                     nativePoolBusy = false;
                     if (active.getAsBoolean()) result.run();
+                    else if (abandoned != null && !io.isShutdown()) io.execute(abandoned);
                     render();
                 });
             } catch (Exception error) {

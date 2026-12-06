@@ -115,17 +115,22 @@ public final class SharedPoolTrade {
         /** True when this row only combines the holder's claims. Then claims is their count and pay equals receive. */
         public final boolean combine;
         public final int claims;
+        /** How many of the holder's coins fund a swap. A buy that does not fit can only be helped by combining when this is two or more. */
+        public final int fundingCount;
+        private final List<String> inputs;
         public final BigDecimal pay, receive, price, fee;
         private final SharedPoolTrade owner;
         private final String marker;
         private final List<String> build;
         private final int receiveIndex;
 
-        Quote(SharedPoolTrade owner, boolean buy, PoolCurve.Quote quote, String marker, List<String> build, int receiveIndex) {
+        Quote(SharedPoolTrade owner, boolean buy, PoolCurve.Quote quote, String marker, List<String> build, int receiveIndex, int fundingCount) {
             this.owner = owner;
             this.buy = buy;
             combine = false;
             claims = 0;
+            this.fundingCount = fundingCount;
+            inputs = List.of(marker);
             pay = quote.inAmount;
             receive = quote.outAmount;
             price = quote.effPrice;
@@ -136,11 +141,14 @@ public final class SharedPoolTrade {
         }
 
         // The first combined claim stands in for the market marker: once it is spent this row is stale.
-        Quote(SharedPoolTrade owner, BigDecimal total, int claims, String first, List<String> build) {
+        Quote(SharedPoolTrade owner, BigDecimal total, List<String> spent, List<String> build) {
             this.owner = owner;
             buy = false;
             combine = true;
-            this.claims = claims;
+            claims = spent.size();
+            fundingCount = spent.size();
+            inputs = List.copyOf(spent);
+            String first = spent.get(0);
             pay = total;
             receive = total;
             price = null;
@@ -168,10 +176,10 @@ public final class SharedPoolTrade {
             successor = hex(outputs.getJSONObject(0).getString("coinid"), 32);
         }
 
-        /** Within the node link, and under the stock 65,536-byte transaction limit once the signature and header are added. */
+        /** Within the node link and the stock 65,536-byte transaction limit once the signature and header are added. The signed row is what crosses the link. */
         // The mined TxPoW was 4,534 to 4,608 bytes larger than the unsigned row with a default key; 8,192 leaves room for larger trees.
         // ponytail: fixed stock limit and allowance; read the tip's magic and measure per key shape if either ever changes.
-        public boolean fits() { return unsignedHexChars <= linkHexLimit && unsignedHexChars <= 2 * (65536 - 8192); }
+        public boolean fits() { return unsignedHexChars + 2 * 8192 <= Math.min(linkHexLimit, 2 * 65536); }
     }
 
     private static void require(boolean condition, String message) {
@@ -273,9 +281,11 @@ public final class SharedPoolTrade {
         List<String> build = new ArrayList<>();
         for (String fixed : new String[]{id, minimaId, dollarId}) build.add("txninput id:%s coinid:" + fixed);
         BigDecimal funded = BigDecimal.ZERO;
+        int fundingCount = 0;
         for (Funding funding : available) {
             build.add("txninput id:%s coinid:" + funding.id);
             funded = funded.add(funding.amount);
+            fundingCount++;
             if (funded.compareTo(pay) >= 0) break;
         }
         require(funded.compareTo(pay) >= 0, "Insufficient spendable funding.");
@@ -300,14 +310,17 @@ public final class SharedPoolTrade {
             // Pin the wallet's claim tracking state before review, so signing cannot change the transaction ID.
             field(build, com.eurobuddha.account.VirtualWallet.OWNER_PORT, profile.address);
         }
-        return new Quote(this, buy, quote, id, build, buy && hasChange ? 2 : 1);
+        return new Quote(this, buy, quote, id, build, buy && hasChange ? 2 : 1, fundingCount);
     }
 
     public boolean canCombine() { return profile.deployment.version == 3; }
 
-    /** Combines up to eight of this account's claims into one before a quote. No pool coin is spent and no price is locked. */
-    public Quote previewCombine() throws Exception {
+    public Quote previewCombine() throws Exception { return previewCombine(8); }
+
+    /** Combines up to the given number of this account's claims into one before a quote. No pool coin is spent and no price is locked. */
+    public Quote previewCombine(int maximum) throws Exception {
         require(canCombine(), "This market cannot combine claims.");
+        require(maximum >= 2 && maximum <= 8, "Invalid claim count.");
         verify();
         JSONArray candidates = coins("tokenid:" + profile.deployment.token + " address:" + profile.deployment.custody
                 + " state:" + profile.key + " checkmempool:true");
@@ -321,18 +334,20 @@ public final class SharedPoolTrade {
         }
         require(owned.size() >= 2, "There is nothing to combine.");
         owned.sort(Comparator.comparing((Funding funding) -> funding.amount).reversed().thenComparing(funding -> funding.id));
-        List<Funding> chosen = owned.subList(0, Math.min(8, owned.size()));
+        List<Funding> chosen = owned.subList(0, Math.min(maximum, owned.size()));
         List<String> build = new ArrayList<>();
+        List<String> spent = new ArrayList<>();
         BigDecimal total = BigDecimal.ZERO;
         for (Funding claim : chosen) {
             build.add("txninput id:%s coinid:" + claim.id);
+            spent.add(claim.id);
             total = total.add(claim.amount);
         }
         output(build, profile.deployment.custody, profile.deployment.token, total, true);
         field(build, 0, profile.deployment.domain); field(build, 1, "1"); field(build, 2, profile.key);
         field(build, 6, profile.deployment.escrow); field(build, 7, chosen.get(0).id); field(build, 20, "10");
         field(build, com.eurobuddha.account.VirtualWallet.OWNER_PORT, profile.address);
-        return new Quote(this, total, chosen.size(), chosen.get(0).id, build);
+        return new Quote(this, total, spent, build);
     }
 
     private static final class Funding {
@@ -376,15 +391,30 @@ public final class SharedPoolTrade {
 
     public void discard(Prepared row) { if (row != null && row.quote.owner == this) discard(row.id); }
 
+    // Deleting a prepared row is always safe, so it must not depend on the session still being active.
     private void discard(String id) {
-        try { read("txndelete id:" + id); } catch (Exception ignored) {}
+        try { commands.read("txndelete id:" + id); } catch (Exception ignored) {}
     }
 
     private void available(Prepared row) throws Exception {
         require(row.fits(), "This swap exceeds the Android node link before signing.");
-        if (row.quote.combine)
-            require(coins("coinid:" + hex(row.quote.marker, 32) + " checkmempool:true").length() == 1, "A claim changed. Review again.");
+        if (row.quote.combine) requireUnspentClaims(row.quote.inputs);
         else requireUnspentMarker(row.quote.marker);
+    }
+
+    // Only the holder can spend these. If any is gone the combine can never settle.
+    private void requireUnspentClaims(Iterable<String> claims) throws Exception {
+        for (String claim : claims)
+            require(coins("coinid:" + hex(claim, 32) + " checkmempool:true").length() == 1, "A claim changed. Review again.");
+    }
+
+    private static List<String> spentBy(JSONObject saved) throws Exception {
+        List<String> all = new ArrayList<>();
+        JSONArray inputs = saved.optJSONArray("inputs");
+        if (saved.optBoolean("combine") && inputs != null)
+            for (int i = 0; i < inputs.length(); i++) all.add(hex(inputs.getString(i), 32));
+        else all.add(hex(saved.getString("marker"), 32));
+        return all;
     }
 
     private void requireUnspentMarker(String marker) throws Exception {
@@ -407,7 +437,8 @@ public final class SharedPoolTrade {
     public void retry(SharedPoolJournal journal) throws Exception {
         JSONObject row = status(journal);
         require(row != null && "pending".equals(row.optString("state")), "There is no pending swap to submit.");
-        requireUnspentMarker(row.getString("marker"));
+        if (row.optBoolean("combine")) requireUnspentClaims(spentBy(row));
+        else requireUnspentMarker(row.getString("marker"));
         String id = "shared_" + UUID.randomUUID().toString().replace("-", "");
         String data = row.getString("data");
         require(data.length() <= 132096 && data.matches("0x[0-9a-fA-F]+"), "Invalid saved swap data.");
@@ -426,7 +457,9 @@ public final class SharedPoolTrade {
         JSONObject saved = journal.latest();
         if (saved == null) return null;
         verify();
-        String original = hex(saved.getString("marker"), 32);
+        // A swap row is settled or superseded by whoever spends the market marker. A combine row is decided by
+        // the first spend of any of its claims: ours, or a different transaction that makes ours impossible.
+        List<String> original = spentBy(saved);
         String transaction = hex(saved.getString("transaction"), 32);
         long start = saved.getLong("height");
         long tip = object("block").getLong("block");
@@ -488,7 +521,7 @@ public final class SharedPoolTrade {
         }
     }
 
-    private BlockSpend blockSpend(long height, String marker, String transaction) throws Exception {
+    private BlockSpend blockSpend(long height, List<String> markers, String transaction) throws Exception {
         JSONObject block = object("txpow block:" + height);
         String blockId = hex(block.getString("txpowid"), 32);
         JSONObject body = block.getJSONObject("body");
@@ -506,7 +539,10 @@ public final class SharedPoolTrade {
             }
             JSONArray inputs = txn.getJSONArray("inputs");
             for (int j = 0; j < inputs.length(); j++) {
-                if (!same(inputs.getJSONObject(j).optString("coinid"), marker)) continue;
+                String spent = inputs.getJSONObject(j).optString("coinid");
+                boolean watched = false;
+                for (String marker : markers) watched |= same(spent, marker);
+                if (!watched) continue;
                 JSONObject inclusion = object("txpow onchain:" + id);
                 if (!inclusion.optBoolean("found") || !same(inclusion.optString("blockid"), blockId))
                     return new BlockSpend(blockId, "pending", false, false);
@@ -540,7 +576,7 @@ public final class SharedPoolTrade {
             require(invalid == null && "0".equals(checked.optString("burn")), invalid == null ? "Unexpected swap burn." : invalid);
             long height = object("block").getLong("block");
             journal.save(new JSONObject().put("transaction", row.transaction).put("receiveCoin", row.receiveCoin)
-                    .put("successor", row.successor).put("marker", row.quote.marker)
+                    .put("successor", row.successor).put("marker", row.quote.marker).put("inputs", new JSONArray(row.quote.inputs))
                     .put("height", height).put("data", export.getString("data")));
             return object("txnpost id:" + row.id + " auto:false mine:false");
         } finally {
