@@ -112,6 +112,9 @@ public final class SharedPoolTrade {
 
     public static final class Quote {
         public final boolean buy;
+        /** True when this row only combines the holder's claims. Then claims is their count and pay equals receive. */
+        public final boolean combine;
+        public final int claims;
         public final BigDecimal pay, receive, price, fee;
         private final SharedPoolTrade owner;
         private final String marker;
@@ -121,6 +124,8 @@ public final class SharedPoolTrade {
         Quote(SharedPoolTrade owner, boolean buy, PoolCurve.Quote quote, String marker, List<String> build, int receiveIndex) {
             this.owner = owner;
             this.buy = buy;
+            combine = false;
+            claims = 0;
             pay = quote.inAmount;
             receive = quote.outAmount;
             price = quote.effPrice;
@@ -128,6 +133,21 @@ public final class SharedPoolTrade {
             this.marker = marker;
             this.build = new ArrayList<>(build);
             this.receiveIndex = receiveIndex;
+        }
+
+        // The first combined claim stands in for the market marker: once it is spent this row is stale.
+        Quote(SharedPoolTrade owner, BigDecimal total, int claims, String first, List<String> build) {
+            this.owner = owner;
+            buy = false;
+            combine = true;
+            this.claims = claims;
+            pay = total;
+            receive = total;
+            price = null;
+            fee = BigDecimal.ZERO;
+            marker = first;
+            this.build = new ArrayList<>(build);
+            receiveIndex = 0;
         }
     }
 
@@ -147,6 +167,11 @@ public final class SharedPoolTrade {
             receiveCoin = hex(outputs.getJSONObject(quote.receiveIndex).getString("coinid"), 32);
             successor = hex(outputs.getJSONObject(0).getString("coinid"), 32);
         }
+
+        /** Within the node link, and under the stock 65,536-byte transaction limit once the signature and header are added. */
+        // The mined TxPoW was 4,534 to 4,608 bytes larger than the unsigned row with a default key; 8,192 leaves room for larger trees.
+        // ponytail: fixed stock limit and allowance; read the tip's magic and measure per key shape if either ever changes.
+        public boolean fits() { return unsignedHexChars <= linkHexLimit && unsignedHexChars <= 2 * (65536 - 8192); }
     }
 
     private static void require(boolean condition, String message) {
@@ -278,6 +303,38 @@ public final class SharedPoolTrade {
         return new Quote(this, buy, quote, id, build, buy && hasChange ? 2 : 1);
     }
 
+    public boolean canCombine() { return profile.deployment.version == 3; }
+
+    /** Combines up to eight of this account's claims into one before a quote. No pool coin is spent and no price is locked. */
+    public Quote previewCombine() throws Exception {
+        require(canCombine(), "This market cannot combine claims.");
+        verify();
+        JSONArray candidates = coins("tokenid:" + profile.deployment.token + " address:" + profile.deployment.custody
+                + " state:" + profile.key + " checkmempool:true");
+        Set<String> unique = new HashSet<>();
+        List<Funding> owned = new ArrayList<>();
+        for (int i = 0; i < candidates.length(); i++) {
+            JSONObject coin = candidates.getJSONObject(i);
+            String candidate = hex(coin.getString("coinid"), 32);
+            if (holderCoin(coin, candidate) && unique.add(candidate.toLowerCase(Locale.ROOT)))
+                owned.add(new Funding(candidate, positive(coin.getString("tokenamount"), 6)));
+        }
+        require(owned.size() >= 2, "There is nothing to combine.");
+        owned.sort(Comparator.comparing((Funding funding) -> funding.amount).reversed().thenComparing(funding -> funding.id));
+        List<Funding> chosen = owned.subList(0, Math.min(8, owned.size()));
+        List<String> build = new ArrayList<>();
+        BigDecimal total = BigDecimal.ZERO;
+        for (Funding claim : chosen) {
+            build.add("txninput id:%s coinid:" + claim.id);
+            total = total.add(claim.amount);
+        }
+        output(build, profile.deployment.custody, profile.deployment.token, total, true);
+        field(build, 0, profile.deployment.domain); field(build, 1, "1"); field(build, 2, profile.key);
+        field(build, 6, profile.deployment.escrow); field(build, 7, chosen.get(0).id); field(build, 20, "10");
+        field(build, com.eurobuddha.account.VirtualWallet.OWNER_PORT, profile.address);
+        return new Quote(this, total, chosen.size(), chosen.get(0).id, build);
+    }
+
     private static final class Funding {
         final String id;
         final BigDecimal amount;
@@ -324,9 +381,10 @@ public final class SharedPoolTrade {
     }
 
     private void available(Prepared row) throws Exception {
-        require(row.unsignedHexChars <= row.linkHexLimit,
-                "This swap exceeds the Android node link before signing.");
-        requireUnspentMarker(row.quote.marker);
+        require(row.fits(), "This swap exceeds the Android node link before signing.");
+        if (row.quote.combine)
+            require(coins("coinid:" + hex(row.quote.marker, 32) + " checkmempool:true").length() == 1, "A claim changed. Review again.");
+        else requireUnspentMarker(row.quote.marker);
     }
 
     private void requireUnspentMarker(String marker) throws Exception {

@@ -3481,7 +3481,7 @@ public class MainActivity extends AppCompatActivity {
             layout.topMargin = dp(10);
             col.addView(card, layout);
             TextView title = new TextView(this);
-            title.setText("PandaPools · MINIMA / MXUSD");
+            title.setText("PandaPools · MINIMA / MxUSD");
             title.setTextColor(Design.TEXT());
             title.setTextSize(16);
             title.setTypeface(Design.sansBold());
@@ -3566,10 +3566,13 @@ public class MainActivity extends AppCompatActivity {
     private static String nativePoolStatus(JSONObject receipt) {
         switch (receipt.optString("state")) {
             case "confirmed":
+                if (receipt.optBoolean("combine"))
+                    return "Claims combined on Minima\n" + receipt.optInt("claims") + " claims → " + receipt.optString("receive") + " MxUSD in one claim";
                 boolean buy = receipt.optBoolean("buy");
-                return "Confirmed on Minima\n" + receipt.optString("pay") + (buy ? " MXUSD → " : " MINIMA → ")
-                        + receipt.optString("receive") + (buy ? " MINIMA" : " MXUSD");
+                return "Confirmed on Minima\n" + receipt.optString("pay") + (buy ? " MxUSD → " : " MINIMA → ")
+                        + receipt.optString("receive") + (buy ? " MINIMA" : " MxUSD");
             case "superseded":
+                if (receipt.optBoolean("combine")) return "A claim changed before your claims were combined. Review again.";
                 return "The pool moved before your swap settled. Review a fresh quote.";
             default:
                 return "Checking your saved swap on Minima";
@@ -3635,7 +3638,7 @@ public class MainActivity extends AppCompatActivity {
         Runnable update = () -> {
             buy.setEnabled(!buying[0]);
             sell.setEnabled(buying[0]);
-            amount.setHint(buying[0] ? "Pay MXUSD" : "Pay MINIMA");
+            amount.setHint(buying[0] ? "Pay MxUSD" : "Pay MINIMA");
         };
         buy.setOnClickListener(v -> { buying[0] = true; update.run(); });
         sell.setOnClickListener(v -> { buying[0] = false; update.run(); });
@@ -3647,9 +3650,17 @@ public class MainActivity extends AppCompatActivity {
                     runSharedPool(active, () -> {
                         SharedPoolTrade.Quote quote = trade.preview(direction, input);
                         SharedPoolTrade.Prepared row = trade.prepare(quote);
-                        if (row.unsignedHexChars > row.linkHexLimit) {
+                        if (!row.fits()) {
                             trade.discard(row);
-                            throw new java.io.IOException("This swap is too large for the paired node. Update it or use a smaller amount.");
+                            String tooLarge = "This swap is too large for the paired node. Update it or use a smaller amount.";
+                            if (!direction || !trade.canCombine()) throw new java.io.IOException(tooLarge);
+                            // Too many small claims for one transaction. Offer to combine them first.
+                            SharedPoolTrade.Prepared joined = trade.prepare(trade.previewCombine());
+                            if (!joined.fits()) {
+                                trade.discard(joined);
+                                throw new java.io.IOException(tooLarge);
+                            }
+                            return () -> sharedPoolReview(trade, journal, active, joined);
                         }
                         return () -> sharedPoolReview(trade, journal, active, row);
                     });
@@ -3659,16 +3670,19 @@ public class MainActivity extends AppCompatActivity {
     private void sharedPoolReview(SharedPoolTrade trade, SharedPoolJournal journal,
                                   java.util.function.BooleanSupplier active, SharedPoolTrade.Prepared row) {
         SharedPoolTrade.Quote quote = row.quote;
-        String payUnit = quote.buy ? " MXUSD" : " MINIMA";
-        String receiveUnit = quote.buy ? " MINIMA" : " MXUSD";
-        String shownPrice = SharedPoolTrade.plain(quote.price.round(new java.math.MathContext(4, RoundingMode.DOWN)));
-        String review = "Pay " + SharedPoolTrade.plain(quote.pay) + payUnit
+        String payUnit = quote.buy ? " MxUSD" : " MINIMA";
+        String receiveUnit = quote.buy ? " MINIMA" : " MxUSD";
+        String review = quote.combine
+                ? "Your MxUSD is in too many small claims for one swap."
+                + "\nCombine " + quote.claims + " claims into one of " + SharedPoolTrade.plain(quote.receive) + " MxUSD."
+                + "\nNo pool funds move and no price is locked.\nSwap again once it confirms.\nEthereum gas 0 ETH"
+                : "Pay " + SharedPoolTrade.plain(quote.pay) + payUnit
                 + "\nReceive " + SharedPoolTrade.plain(quote.receive) + receiveUnit
-                + "\nPrice " + shownPrice + " MXUSD per MINIMA"
+                + "\nPrice " + SharedPoolTrade.plain(quote.price.round(new java.math.MathContext(4, RoundingMode.DOWN))) + " MxUSD per MINIMA"
                 + "\nPool fee " + SharedPoolTrade.plain(quote.fee) + payUnit + " (0.5%)\nEthereum gas 0 ETH";
         boolean[] approved = {false};
-        AlertDialog confirmation = dialog().setTitle("Confirm PandaPools swap").setMessage(review)
-                .setNegativeButton("Cancel", null).setPositiveButton("Swap", (d, w) -> {
+        AlertDialog confirmation = dialog().setTitle(quote.combine ? "Combine MxUSD claims" : "Confirm PandaPools swap").setMessage(review)
+                .setNegativeButton("Cancel", null).setPositiveButton(quote.combine ? "Combine" : "Swap", (d, w) -> {
                     if (!active.getAsBoolean()) { toast("Wallet session changed. Review again."); return; }
                     approved[0] = true;
                     runSharedPool(active, () -> {

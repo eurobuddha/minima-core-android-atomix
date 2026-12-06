@@ -33,7 +33,7 @@ public final class SharedPoolJournal {
         synchronized (Handover.LOCK) {
             synchronized (SharedPoolJournal.class) {
                 requireReady();
-                signed.put("state", "pending").put("buy", quote.buy)
+                signed.put("state", "pending").put("buy", quote.buy).put("combine", quote.combine).put("claims", quote.claims)
                         .put("pay", SharedPoolTrade.plain(quote.pay)).put("receive", SharedPoolTrade.plain(quote.receive));
                 if (!preferences.edit().putString(key, signed.toString()).commit())
                     throw new IOException("Could not save the signed swap.");
