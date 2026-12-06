@@ -140,6 +140,16 @@ public final class SharedPoolTrade {
             this.receiveIndex = receiveIndex;
         }
 
+        /** A new combine that spends one of a stuck combine's claims makes the old one impossible, whichever is mined.
+         *  Either way the holder ends with combined claims, so it may take the journal's place. */
+        boolean replaces(JSONObject saved) {
+            JSONArray old = saved == null ? null : saved.optJSONArray("inputs");
+            if (!combine || old == null || !saved.optBoolean("combine")) return false;
+            for (int i = 0; i < old.length(); i++)
+                for (String mine : inputs) if (same(mine, old.optString(i))) return true;
+            return false;
+        }
+
         // The first combined claim stands in for the market marker: once it is spent this row is stale.
         Quote(SharedPoolTrade owner, BigDecimal total, List<String> spent, List<String> build) {
             this.owner = owner;
@@ -423,7 +433,7 @@ public final class SharedPoolTrade {
     }
 
     public JSONObject confirm(Prepared row, SharedPoolJournal journal) throws Exception {
-        journal.requireReady();
+        journal.requireReady(row.quote);
         try {
             submit(row, signed -> journal.save(row.quote, signed));
         } catch (Exception error) {

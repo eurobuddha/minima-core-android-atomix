@@ -24,15 +24,16 @@ public final class SharedPoolJournal {
         return saved.isEmpty() ? null : new JSONObject(saved);
     }
 
-    void requireReady() throws Exception {
+    void requireReady(SharedPoolTrade.Quote next) throws Exception {
         if (Handover.active()) throw new IOException("AtomiX is handing over to Dexicon.");
-        if (pending(latest())) throw new IOException("Check your previous PandaPools swap first.");
+        JSONObject saved = latest();
+        if (pending(saved) && !next.replaces(saved)) throw new IOException("Check your previous PandaPools swap first.");
     }
 
     void save(SharedPoolTrade.Quote quote, JSONObject signed) throws Exception {
         synchronized (Handover.LOCK) {
             synchronized (SharedPoolJournal.class) {
-                requireReady();
+                requireReady(quote);
                 signed.put("state", "pending").put("buy", quote.buy).put("combine", quote.combine).put("claims", quote.claims)
                         .put("pay", SharedPoolTrade.plain(quote.pay)).put("receive", SharedPoolTrade.plain(quote.receive));
                 if (!preferences.edit().putString(key, signed.toString()).commit())

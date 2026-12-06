@@ -3609,6 +3609,21 @@ public class MainActivity extends AppCompatActivity {
                             trade.retry(journal);
                             return () -> toast("Swap submitted. Check its confirmation in Market.");
                         }));
+                        if (status.optBoolean("combine")) {
+                            // A combine the node would not take is replaced by a fresh one over the same claims.
+                            SharedPoolTrade.Prepared[] held = {null};
+                            pending.setNeutralButton("Combine again", (d, w) -> runSharedPool(active, () -> {
+                                for (int claims = 8; claims >= 2; claims /= 2) {
+                                    SharedPoolTrade.Prepared joined = trade.prepare(trade.previewCombine(claims));
+                                    if (joined.fits()) {
+                                        held[0] = joined;
+                                        return () -> sharedPoolReview(trade, journal, active, joined);
+                                    }
+                                    trade.discard(joined);
+                                }
+                                throw new java.io.IOException("These claims are too large to combine on the paired node.");
+                            }, () -> trade.discard(held[0])));
+                        }
                     }
                     pending.show();
                 } else if (Handover.active()) {

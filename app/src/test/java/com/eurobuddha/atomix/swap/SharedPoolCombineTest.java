@@ -90,6 +90,26 @@ public final class SharedPoolCombineTest {
                 "port:7 value:" + ids[9], "port:20 value:10", "port:254 value:" + ADDRESS), rest);
     }
 
+    @Test public void onlyACombineOverTheSameClaimsMayReplaceAStuckCombine() throws Exception {
+        JSONArray claims = new JSONArray();
+        String[] ids = new String[5];
+        for (int i = 1; i <= 4; i++) { ids[i] = child(word(0x600 + i), 1); claims.put(claim(ids[i], word(0x600 + i), String.valueOf(i), KEY, null)); }
+        SharedPoolTrade trade = trade(3, claims, new ArrayList<>(), 40000);
+        SharedPoolJournal journal = trade.journal(org.robolectric.RuntimeEnvironment.getApplication().getSharedPreferences("combine", 0));
+        SharedPoolTrade.Quote first = trade.previewCombine(2);
+        journal.save(first, new JSONObject().put("transaction", word(0x71)).put("inputs", new JSONArray().put(ids[4]).put(ids[3])));
+        assertTrue(SharedPoolJournal.pending(journal.latest()));
+        // The same largest claims again: allowed, and it takes the journal's place.
+        journal.requireReady(trade.previewCombine(4));
+        journal.save(trade.previewCombine(4), new JSONObject().put("transaction", word(0x72)).put("inputs", new JSONArray().put(ids[4])));
+        assertEquals(word(0x72), journal.latest().getString("transaction"));
+        // A combine that shares no claim with the stuck one, and any swap, must still wait.
+        JSONArray others = new JSONArray().put(claim(child(word(0x610), 1), word(0x610), "9", KEY, null)).put(claim(child(word(0x611), 1), word(0x611), "8", KEY, null));
+        SharedPoolTrade.Quote unrelated = trade(3, others, new ArrayList<>(), 40000).previewCombine(2);
+        try { journal.requireReady(unrelated); fail(); }
+        catch (java.io.IOException expected) { assertEquals("Check your previous PandaPools swap first.", expected.getMessage()); }
+    }
+
     @Test public void refusesWhenThereIsNothingToCombineOrTheDeploymentForbidsIt() throws Exception {
         JSONArray one = new JSONArray().put(claim(child(word(0x300), 1), word(0x300), "5", KEY, null));
         try { trade(3, one, new ArrayList<>(), 40000).previewCombine(); fail(); }
