@@ -11,9 +11,13 @@ public final class PoolReview {
     private static final BigDecimal NOTICE = new BigDecimal("0.0001");
     public final BigDecimal receive, price, fee, nativeLock;
     public final BigInteger usdtAtoms;
+    /** The curve quote this review was built from (reserves after the swap, effective price). */
+    final PoolCurve.Quote curve;
 
     public static final class Snapshot {
         public final BigDecimal minima, usdt;
+        /** The provider's per-swap limit on the USDT side of one swap, or null when it set none. */
+        public final BigDecimal cap;
         public final String genesis, chain, token, vault, creationTx;
         public final long revision;
         private Snapshot(JSONObject json) throws Exception {
@@ -29,6 +33,17 @@ public final class PoolReview {
             creationTx = json.has("creationTx") ? text(json, "creationTx") : null;
             if (creationTx != null && !creationTx.matches("0x[0-9a-fA-F]{64}"))
                 throw new IllegalArgumentException("Invalid pool deployment transaction");
+            // Same checks as pool-snapshot.cjs reserveSnapshot: an optional cap, and owner signatures that must be well formed.
+            cap = json.has("cap") ? amount(text(json, "cap"), 6) : null;
+            if (json.has("marketCert")) {
+                JSONObject cert = json.optJSONObject("marketCert");
+                Object nativeSig = cert == null ? null : cert.opt("native"), ethSig = cert == null ? null : cert.opt("eth");
+                if (!(nativeSig instanceof String) || ((String) nativeSig).length() > 45000
+                        || ((String) nativeSig).length() % 2 != 0 || !((String) nativeSig).matches("0x[0-9a-fA-F]+")
+                        || ((String) nativeSig).length() < 4
+                        || !(ethSig instanceof String) || !((String) ethSig).matches("0x[0-9a-fA-F]{130}"))
+                    throw new IllegalArgumentException("Invalid market owner signatures");
+            }
             if (!genesis.matches("0x[0-9a-fA-F]{64}") || !chain.matches("[1-9][0-9]{0,19}")
                     || !token.matches("0x[0-9a-fA-F]{40}") || !vault.matches("0x[0-9a-fA-F]{40}"))
                 throw new IllegalArgumentException("Invalid pool network");
@@ -63,6 +78,7 @@ public final class PoolReview {
         PoolCurve.Pool pool = new PoolCurve.Pool(snapshot.minima, snapshot.usdt);
         BigDecimal curveInput = buy ? pay : pay.subtract(NOTICE);
         PoolCurve.Quote q = buy ? PoolCurve.quoteTtoM(pool, curveInput) : PoolCurve.quoteMtoT(pool, curveInput);
+        curve = q;
         if (!q.ok || (buy && q.outAmount.compareTo(NOTICE) <= 0))
             throw new IllegalArgumentException("Output is below the payable minimum.");
         // The Ethereum vault represents the native leg in 18-place units.
