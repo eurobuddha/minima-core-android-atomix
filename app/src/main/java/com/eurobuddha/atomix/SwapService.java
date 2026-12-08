@@ -131,6 +131,9 @@ public class SwapService extends Service {
         engine.setNoticeSink((to, hh, st, why, market) -> {
             if (crypto != null && identity != null) SwapTake.notice(node, crypto, to, identity.publicId(), hh, st, why, market, SwapTake.QUIET);
         });
+        // 0.2.73: a buy notice whose lock never appeared is dropped by the engine; stop re-arming it after a restart too
+        engine.setIncomingDropped(hh -> prefs.edit().putString(SwapTake.P_PENDING,
+                SwapTake.forget(prefs.getString(SwapTake.P_PENDING, ""), TradingContext.active(), hh)).apply());
         otcDb = new OtcDb(this);
         engine.setOtcDb(otcDb);
         otc = new OtcController(node, otcDb, engine, new OtcController.Ui() {
@@ -306,15 +309,16 @@ public class SwapService extends Service {
             return;
         }
         ensureDerivations();
-        // Stand down while the Activity is foreground (it polls then) or mid-sweep — its sequential legs
-        // own the ETH "pending" nonce / mxUSDT coin selection; a Service poll could submit a colliding tx.
+        // Stand down while the Activity is foreground (it polls then). A pool buy also waits out a sweep.
         if(!MainActivity.FOREGROUND && !MainActivity.SWEEP_ACTIVE && poolCrypto!=null && wallet.ready()){
             final CryptoProvider channel=poolCrypto;
             final org.web3j.crypto.Credentials owner=wallet.creds();
             com.eurobuddha.atomix.swap.PoolBuyJob.advance(this,prefs,node,minima,owner,channel,
                     ()->!serviceStopped && !MainActivity.FOREGROUND && !MainActivity.SWEEP_ACTIVE && paired && poolCrypto==channel && owner==wallet.creds(),null);
         }
-        if (!MainActivity.FOREGROUND && !MainActivity.SWEEP_ACTIVE && engine != null) {
+        // 0.2.73 (fifth review): settlement never waits on a sweep. poll() runs on every pass; only the republishes and
+        // the coin keeper (sends that pick their own coins) wait while MainActivity.SWEEP_ACTIVE.
+        if (!MainActivity.FOREGROUND && engine != null) {
             // Re-arm the responder guard from the PERSISTED config on EVERY pass, BEFORE poll() — a
             // cancel/edit made in the other host must reach this engine's guard (a cancelled order's
             // pairs are disabled → declines every take), and after a fg/bg handoff the Activity may have
@@ -325,9 +329,11 @@ public class SwapService extends Service {
                 maybePegWithdraw();           // feed down too long → pull the order + disarm the guard
             }
             engine.poll();
-            maybeAutoRepublish();
-            maybeRepublishOtc();              // OTC availability parity — it ages out of the board too
-            if (prefs.getBoolean("auto_publish", false)) engine.maintainLadderCoins(true);
+            if (!MainActivity.SWEEP_ACTIVE) {
+                maybeAutoRepublish();
+                maybeRepublishOtc();          // OTC availability parity — it ages out of the board too
+                if (prefs.getBoolean("auto_publish", false)) engine.maintainLadderCoins(true);
+            }
         }
     }
 

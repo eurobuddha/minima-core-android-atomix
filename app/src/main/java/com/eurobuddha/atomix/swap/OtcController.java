@@ -173,7 +173,7 @@ public final class OtcController {
             if ((!agreed && !implicitAccept) || !matchingTerms(m, d)) return;
             d.hash = m.hash; d.status = OtcDb.ST_EXECUTING; if (!otcDb.replaceDeal(expected, d)) return;
             if (OtcOffer.LP_SELLS_MINIMA.equals(d.side)) {   // instigator locked USDT → find it via getContract
-                engine.addIncomingHashlock(m.hash);
+                engine.addOtcHashlock(m.hash);   // never dropped by the buy-notice TTL (as the JS)
                 engine.checkBuyNow(m.hash);
             }   // else instigator locked mxUSDT → the Minima scan (addressed to my key) finds it; no eth polling needed
             ui.note("OTC executing", "Counterparty locked — locking your side");

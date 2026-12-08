@@ -639,6 +639,86 @@ public final class MinimaHtlc {
         }, e -> cb.err("the wallet's own address could not be read (" + e + "), so nothing was sent"));
     }
 
+    /** 0.2.73 (sweep fix): ONE self-send turning exactly {@code coinids} (whole coins of {@code tokenid} worth {@code total})
+     *  into one coin per amount in {@code outputs}, plus change, every output to the wallet's OWN address read now
+     *  ({@link #tradingAddress}, the rule of {@link #splitCoins} and of a pinned lock's change). No node coin choice, so a
+     *  sweep can pin the inputs. Checked by the node before posting; a txnpost failure is tagged "POSTED:" (it may have
+     *  gone out), any other error posted nothing. */
+    public void splitExact(List<String> coinids, String total, List<String> outputs, String tokenid,
+                           java.util.function.BooleanSupplier authorized, PostCb cb) {
+        if (!ready()) { cb.err("Minima wallet not ready"); return; }
+        if (coinids == null || coinids.isEmpty() || outputs == null || outputs.isEmpty()) { cb.err("split: nothing to split"); return; }
+        if (!isHex(tokenid)) { cb.err("split: non-hex token"); return; }
+        for (String cid : coinids) if (!isHex(cid)) { cb.err("split: non-hex coinid"); return; }
+        java.math.BigDecimal sum = java.math.BigDecimal.ZERO;
+        for (String o : outputs) {
+            if (!isDecimal(o) || !positive(o)) { cb.err("split: bad output amount " + o); return; }
+            sum = sum.add(new java.math.BigDecimal(o));
+        }
+        if (!isDecimal(total) || new java.math.BigDecimal(total).compareTo(sum) < 0) { cb.err("split: the coins do not cover the outputs"); return; }
+        final String change = new java.math.BigDecimal(total).subtract(sum).stripTrailingZeros().toPlainString();
+        tradingAddress(own -> {
+            String id = txnId();
+            List<String> seq = new ArrayList<>();
+            seq.add("txncreate id:" + id);
+            for (String cid : coinids) seq.add("txninput id:" + id + " coinid:" + cid);
+            for (String o : outputs) seq.add("txnoutput id:" + id + " amount:" + o + " address:" + own + " tokenid:" + tokenid + " storestate:false");
+            if (positive(change)) seq.add("txnoutput id:" + id + " amount:" + change + " address:" + own + " tokenid:" + tokenid + " storestate:false");
+            seq.add("txnsign id:" + id + " publickey:auto");
+            addValidation(seq, id);
+            runSeq(seq, authorized, built -> cmd("txnpost id:" + id + " mine:true txndelete:true", authorized,
+                    posted -> cb.ok(txpowOf(posted)),
+                    e -> { deleteTxn(id); cb.err(NodeApi.ERR_COMMAND_CHANGED.equals(e) ? e : "POSTED:" + e); }),
+                e -> { deleteTxn(id); cb.err(e); });
+        }, e -> cb.err("the wallet's own address could not be read (" + e + "), so nothing was sent"));
+    }
+
+    /** 0.2.73: a sealed message ({@code blobHex} in state 99, as {@link com.eurobuddha.comms.CommsTransport#postBlob}
+     *  writes it) paid from exactly ONE pinned native coin, change to the wallet's own address. A buy sweep gives every
+     *  part its own notice coin this way, so parallel notices never pick one coin. "POSTED:" as {@link #splitExact}. */
+    public void postFromCoin(String coinid, String coinTotal, String address, String amount, String blobHex,
+                             java.util.function.BooleanSupplier authorized, PostCb cb) {
+        if (!ready()) { cb.err("Minima wallet not ready"); return; }
+        String blob = blobHex == null ? "" : blobHex.startsWith("0x") || blobHex.startsWith("0X") ? blobHex.substring(2) : blobHex;
+        if (!isHex(coinid) || !isHex(address) || !blob.matches("[0-9a-fA-F]+")) { cb.err("notice: bad coin, address or message"); return; }
+        if (!isDecimal(amount) || !isDecimal(coinTotal) || new java.math.BigDecimal(coinTotal).compareTo(new java.math.BigDecimal(amount)) < 0) {
+            cb.err("notice: the coin does not cover the message"); return;
+        }
+        final String change = subtract(coinTotal, amount);
+        Consumer<String> build = own -> {
+            String id = txnId();
+            List<String> seq = new ArrayList<>();
+            seq.add("txncreate id:" + id);
+            seq.add("txninput id:" + id + " coinid:" + coinid);
+            seq.add("txnoutput id:" + id + " amount:" + amount + " address:" + address + " tokenid:" + MINIMA_TOKENID + " storestate:true");
+            if (own != null) seq.add("txnoutput id:" + id + " amount:" + change + " address:" + own + " tokenid:" + MINIMA_TOKENID + " storestate:false");
+            seq.add("txnstate id:" + id + " port:99 value:0x" + blob);
+            seq.add("txnsign id:" + id + " publickey:auto");
+            addValidation(seq, id);
+            runSeq(seq, authorized, built -> cmd("txnpost id:" + id + " mine:true txndelete:true", authorized,
+                    posted -> cb.ok(txpowOf(posted)),
+                    e -> { deleteTxn(id); cb.err(NodeApi.ERR_COMMAND_CHANGED.equals(e) ? e : "POSTED:" + e); }),
+                e -> { deleteTxn(id); cb.err(e); });
+        };
+        if (!positive(change)) build.accept(null);
+        else tradingAddress(build, e -> cb.err("the wallet's own address could not be read (" + e + "), so nothing was sent"));
+    }
+
+    /** 0.2.73: the native MINIMA coins a buy sweep may pin for its notices — spendable, at least {@link #CONFIRM_DEPTH}
+     *  deep, not spent in the mempool. Read through the same channel the notices are paid from, after a balance read that
+     *  refuses a reply too large for the IPC parcel (as every coin read here). */
+    public void myNoticeCoins(Consumer<org.json.JSONArray> ok, Consumer<String> err) {
+        tokenBalance(MINIMA_TOKENID, balance -> {
+            int cap = maxSafeCoinRows(MINIMA_TOKENID);
+            if (balance.coins > cap) { err.accept(ERR_TOO_MANY_COINS + ": " + balance.coins + " MINIMA coins, safe limit " + cap); return; }
+            cmd("coins relevant:true sendable:true tokenid:" + MINIMA_TOKENID + " coinage:" + CONFIRM_DEPTH + " checkmempool:true", r -> {
+                Object resp = r.opt("response");
+                if (!(resp instanceof org.json.JSONArray)) { err.accept("coins: invalid reply"); return; }
+                ok.accept((org.json.JSONArray) resp);
+            }, err);
+        }, err);
+    }
+
     /** One manual self-send, signed through the same gate as lock/split. */
     public void consolidateCoins(int maxCoins, PostCb cb) {
         if (maxCoins < 3 || maxCoins > 20) { cb.err("Consolidate requires 3–20 inputs"); return; }

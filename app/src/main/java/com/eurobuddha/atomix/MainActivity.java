@@ -254,9 +254,10 @@ public class MainActivity extends AppCompatActivity {
                 // key stale until the process dies, and the FGS lives for days. Throttled inside.
                 IdentityWatch.check(node, wallet, minima, prefs, ui, notifier);
             }
-            if (sweepRun == null || !sweepRun.sell) {  // stand down only mid-SELL-sweep — a poll republish/claim
-                                                       // could re-select a sell leg's mxUSDT coins. (A BUY sweep is
-                                                       // nonce-serialized, so the poller may run alongside it.)
+            // 0.2.73 (fifth review): settlement never waits on a sweep. poll() (claims, reveals, withdraws, refunds and the
+            // responder, which never takes a pinned sweep coin) runs every tick, as for a buy sweep in 0.2.72; only the
+            // sends that pick their own coins (the republishes) and the coin keeper wait for the sweep to end.
+            {
                 // Re-arm the responder guard from the PERSISTED config on EVERY pass, BEFORE poll() — a
                 // cancel/edit (in either host) must reach this engine's guard (disabled pairs decline every
                 // take), and after a fg/bg handoff the OTHER host may have withdrawn/restored while our
@@ -267,10 +268,12 @@ public class MainActivity extends AppCompatActivity {
                     maybePegWithdraw();                // feed down too long → pull the order + disarm the guard
                 }
                 if (engine != null) engine.poll();
-                maybeAutoRepublish();
-                maybeRepublishOtc();                   // keep my OTC availability live too
-                if (engine != null && prefs.getBoolean("auto_publish", false))
-                    engine.maintainLadderCoins(!SWEEP_ACTIVE);   // replenish coins consumed by fills (rate-limited)
+                if (!SWEEP_ACTIVE) {
+                    maybeAutoRepublish();
+                    maybeRepublishOtc();               // keep my OTC availability live too
+                    if (engine != null && prefs.getBoolean("auto_publish", false))
+                        engine.maintainLadderCoins(true);   // replenish coins consumed by fills (rate-limited)
+                }
             }
             if (paired && FOREGROUND && !SWEEP_ACTIVE) advancePoolBuy();
             refreshBalances(false);                 // keep balances current without a restart (read-only, always safe)
@@ -369,6 +372,9 @@ public class MainActivity extends AppCompatActivity {
         engine.setNoticeSink((to, h, st, why, market) -> {
             if (crypto != null && identity != null) SwapTake.notice(node, crypto, to, identity.publicId(), h, st, why, market, SwapTake.QUIET);
         });
+        // 0.2.73: a buy notice whose lock never appeared is dropped by the engine; stop re-arming it after a restart too
+        engine.setIncomingDropped(h -> prefs.edit().putString(SwapTake.P_PENDING,
+                SwapTake.forget(prefs.getString(SwapTake.P_PENDING, ""), TradingContext.active(), h)).apply());
         otcDb = new OtcDb(this);
         engine.setOtcDb(otcDb);
         otc = new OtcController(node, otcDb, engine, new OtcController.Ui() {
@@ -1967,7 +1973,8 @@ public class MainActivity extends AppCompatActivity {
     private void startCheckedSwap(Order maker, String symbol, boolean sellMinima, String minima, String usdt) {
         startLeg(maker, symbol, sellMinima, minima, usdt, new SwapEngine.StartCb() {
             @Override public void ok(String hash) {
-                orderStatus = "✓ Swap started — leg 1 locked. Watching for the counterparty.";
+                orderStatus = sellMinima ? "✓ Swap started — leg 1 locked. Watching for the counterparty."
+                        : "✓ Buy started — the maker was told, then your USDT locked. Watching.";
                 render(); engine.poll();
             }
             @Override public void err(String msg) { orderStatus = "Swap failed: " + msg; render(); }
@@ -1981,12 +1988,13 @@ public class MainActivity extends AppCompatActivity {
      * The handshake's status messages are suppressed during a sweep so they don't clobber the sweep progress.
      */
     private void startLeg(Order maker, String symbol, boolean sellMinima, String minima, String usdt, SwapEngine.StartCb legCb) {
-        startLeg(maker, symbol, sellMinima, minima, usdt, null, null, legCb);
+        startLeg(maker, symbol, sellMinima, minima, usdt, null, null, null, null, legCb);
     }
 
-    /** {@code coins} non-null: a sell-sweep part locked from exactly these coins (SwapEngine.sellSweep's plan). */
+    /** {@code coins} non-null: a sell-sweep part locked from exactly these coins (SwapEngine.sellSweep's plan).
+     *  {@code noticePosted} (a buy-sweep part, else null): runs once the node answered its notice post. */
     private void startLeg(Order maker, String symbol, boolean sellMinima, String minima, String usdt,
-                          java.util.List<String> coins, String coinsTotal, SwapEngine.StartCb legCb) {
+                          java.util.List<String> coins, String coinsTotal, String[] noticeCoin, Runnable noticePosted, SwapEngine.StartCb legCb) {
         // TAKE-TIME GUARD (fund-safety): don't lock a leg against a maker that has WITHDRAWN from the book. The
         // displayed book can lag up to one poll, so re-check the CURRENT book right before the lock — a maker that
         // switched currency / pulled its market publishes a no-liquidity tombstone (all pairs disabled), so
@@ -2006,7 +2014,7 @@ public class MainActivity extends AppCompatActivity {
                     legCb.err("that market was just withdrawn — refreshing the book, try again in a moment");
                     return;
                 }
-                startLiveLeg(maker, symbol, sellMinima, minima, usdt, coins, coinsTotal, legCb);
+                startLiveLeg(maker, symbol, sellMinima, minima, usdt, coins, coinsTotal, noticeCoin, noticePosted, legCb);
             }
             @Override public void err(String m) { legCb.err("could not read the chain tip — nothing was locked, try again: " + m); }
         }), why -> legCb.err("could not re-read the order book — nothing was locked, try again: " + why));
@@ -2014,49 +2022,56 @@ public class MainActivity extends AppCompatActivity {
 
     /** {@link #startLeg} once the maker has passed the take-time guard. */
     private void startLiveLeg(Order maker, String symbol, boolean sellMinima, String minima, String usdt,
-                              java.util.List<String> coins, String coinsTotal, SwapEngine.StartCb legCb) {
+                              java.util.List<String> coins, String coinsTotal, String[] noticeCoin, Runnable noticePosted, SwapEngine.StartCb legCb) {
         if (sellMinima) {
-            // give mxUSDT (minima), receive USDT (usdt) → mxUSDT→ERC20
+            // give MxUSD (minima), receive USDT (usdt) → MxUSD→ERC20
             if (coins != null) engine.startMinimaToErc20(maker, minima, symbol, usdt, coins, coinsTotal, legCb);
             else engine.startMinimaToErc20(maker, minima, symbol, usdt, legCb);
         } else {
-            // give USDT (usdt), receive mxUSDT (minima) → ERC20→mxUSDT, then hand the maker our sealed hashlock.
-            // A buy-sweep part (legCb a NoticeCb) also hears whether its maker was told: the sweep goes on only then.
-            final BuySweep.NoticeCb notice = legCb instanceof BuySweep.NoticeCb ? (BuySweep.NoticeCb) legCb : null;
-            engine.startErc20ToMinima(maker, symbol, usdt, minima, new SwapEngine.StartCb() {
-                @Override public boolean onPrepared(String hash) { return legCb.onPrepared(hash); }
-                @Override public void ok(String hash) {
-                    legCb.ok(hash);
-                    if (crypto == null || maker.commsPublicId == null || maker.commsPublicId.isEmpty()) {
-                        if (notice != null) notice.untold(hash, crypto == null ? "this app's messaging key is not ready" : "no contact id for that maker");
-                        else if (sweepRun == null) { orderStatus = "✓ Buy started, but the maker's contact key is missing — they may not see it."; render(); }
-                        return;
-                    }
-                    if (engine != null) engine.noteTakeSent(hash, maker.commsPublicId);
-                    SwapTake.send(node, crypto, maker.commsPublicId, identity.publicId(), hash, maker.market(), new CommsTransport.SendCb() {
-                        @Override public void onSent(String txpowid) {
-                            if (notice != null) notice.told(hash);
-                            else if (sweepRun == null) { orderStatus = "✓ Buy started — maker notified, watching."; render(); }
-                        }
-                        @Override public void onFailed(String message) {
-                            if (notice != null) notice.untold(hash, message);
-                            else if (sweepRun == null) { orderStatus = "Buy locked, but maker notify failed: " + message; render(); }
-                        }
-                    });
-                }
-                @Override public void err(String msg) { legCb.err(msg); }
-            });
+            // give USDT (usdt), receive MxUSD (minima) → ERC20→MxUSD. 0.2.73 (owner, 7 Dec 2026): the maker is told
+            // FIRST; the engine locks the USDT only once the node accepted that notice. A maker that cannot be told means
+            // nothing is locked. A sweep part pays its notice from its own pinned MINIMA coin.
+            engine.startErc20ToMinima(maker, symbol, usdt, minima, takeNotice(maker, noticeCoin, noticePosted), legCb);
         }
     }
 
+    /** How a buy tells its maker (SwapTake): sealed to the maker's contact id, paid from {@code coin} when one is pinned,
+     *  else from the node's own coin choice. Accepted only with a txpowid; pending or uncertain is a failure. */
+    private SwapEngine.TakeNotice takeNotice(Order maker, String[] coin, Runnable posted) {
+        return (hash, sentTo, failedTo) -> {
+            // a sweep's next part starts once this notice post is answered (on the UI thread, where the sweep lives)
+            final java.util.function.Consumer<String> sent = t -> { if (posted != null) ui.post(posted); sentTo.accept(t); };
+            final java.util.function.Consumer<String> failed = m -> { if (posted != null) ui.post(posted); failedTo.accept(m); };
+            if (crypto == null || identity == null) { failed.accept("this app's messaging key is not ready"); return; }
+            if (maker.commsPublicId == null || maker.commsPublicId.isEmpty()) { failed.accept("no contact id for that maker"); return; }
+            if (engine != null) engine.noteTakeSent(hash, maker.commsPublicId);   // the only sender whose notices this swap accepts
+            CommsTransport.SendCb told = new CommsTransport.SendCb() {
+                @Override public void onSent(String txpowid) {
+                    if (txpowid != null && txpowid.matches("(?i)0x[0-9a-f]{64}")) sent.accept(txpowid);
+                    else failed.accept("the node gave no transaction id for the notice");
+                }
+                @Override public void onFailed(String message) { failed.accept(message); }
+            };
+            if (coin != null) SwapTake.sendFromCoin(minima, crypto, maker.commsPublicId, identity.publicId(), hash, maker.market(), coin, told);
+            else SwapTake.send(node, crypto, maker.commsPublicId, identity.publicId(), hash, maker.market(), told);
+        };
+    }
+
     // ---- sweep executor (0.2.53: the parts are independent — owner, 30 Nov 2026: "independent of each other. And
-    //      settle in parallel"; "best price first and then in parallel. Not the largest.") ----
-    // SELL: SwapEngine.sellSweep plans every part's coins up front (disjoint, best price first) and locks every funded
-    //       part at once; a part needing another part's change waits for it; no part stops another.
-    // BUY:  BuySweep — one part at a time, best price first, each started once the part before it locked AND told its
-    //       maker (each notice, SwapTake.send, is a node auto-select MINIMA send that cannot be pinned, so two in flight
-    //       could pick one coin). A part refused before anything was recorded never stops the rest; a part locked (or
-    //       maybe locked) whose maker was not told stops the sweep (0.2.54, fund protection: see BuySweep).
+    //      settle in parallel"; "best price first and then in parallel. Not the largest."; 0.2.73, owner 7 Dec 2026: "No
+    //      part waits on another part's confirmations, failures or refusals". Done = every part locks in parallel and
+    //      settles, or a part that cannot be done is refused BEFORE anything of it is locked.) ----
+    // Both: ONE gas check first (SwapEngine.sweepGas): the ETH must cover 0.2.72's start gas once per part; the parts it
+    //       does not cover (the worst-priced) are refused with nothing locked.
+    // SELL: SwapEngine.sellSweep plans every part's coins up front (disjoint, best price first); parts left without a coin
+    //       get an exact one each from ONE self-send split. Planned coins and the split's coins stay pinned until the part
+    //       takes them.
+    // BUY:  BuySweep — ONE USDT approval for every part first (SwapEngine.sweepAllowance); each part's maker is told FIRST
+    //       from its own pinned MINIMA coin (split once if the wallet has too few), and its USDT locks only once that
+    //       notice was accepted.
+    // Each part re-checks, just before it locks, that its maker is live (as 0.2.72).
+    // The parts are STAGGERED, never waiting on makers or confirmations: each starts once the part before it has had its
+    // node post answered (its lock for a sell, its notice for a buy) — one transaction build on the node at a time.
 
     private void startSweep(SweepPlan plan) {
         if (plan == null || plan.legs.isEmpty()) return;
@@ -2065,8 +2080,9 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         sweepRun = plan; sweepLines.clear();
-        // A SELL sweep still stands the pollers down while it runs (its parts reserve coins the keeper must not merge).
-        SWEEP_ACTIVE = plan.sell;
+        // 0.2.73: SWEEP_ACTIVE is set for BOTH directions, so the coin keeper (beginConsolidate, maintainLadderCoins,
+        // ensureLadderCoins) and the republishes never touch a sweep's coins; settlement keeps polling (see watchTick).
+        SWEEP_ACTIVE = true;
         if (plan.sell) startSellSweep(plan); else startBuySweep(plan);
     }
 
@@ -2078,7 +2094,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** (Re)arm the sweep's watchdog: {@code stalled} runs if nothing is reported for {@code ms}. A hung part (a start or
-     *  a notice that never answers) must still release SWEEP_ACTIVE, or every in-flight swap's claim/refund starves. */
+     *  a notice that never answers) must still release SWEEP_ACTIVE, or the republishes and the coin keeper stay off. */
     private void armSweepWatchdog(long ms, Runnable stalled) {
         if (sweepWatchdog != null) ui.removeCallbacks(sweepWatchdog);
         sweepWatchdog = stalled;
@@ -2097,54 +2113,112 @@ public class MainActivity extends AppCompatActivity {
 
     private void startSellSweep(SweepPlan plan) {
         final SweepPlan run = plan;
-        final List<SwapEngine.SellPart> parts = new ArrayList<>();
-        for (SweepLeg leg : plan.legs) parts.add(new SwapEngine.SellPart(leg.maker, leg.minima, "USDT", leg.usdt));
-        // 0.2.54: re-armed on EVERY report, so it fires only once the engine has been silent for a whole funds wait plus
-        // one part's start. A fixed deadline from the start said "stopped" while a part, its wait restarted by another
-        // part's lock, could still start.
-        final Runnable stalled = () -> {
+        final int n = plan.legs.size();
+        final long quiet = SwapEngine.sellSweepWaitCapMs(n) + SwapEngine.SPLIT_MINE_MAX_MS + SWEEP_LEG_TIMEOUT_MS;
+        orderStatus = "Sweeping — checking the Ethereum wallet's gas for all " + n + " parts…"; render();
+        engine.sweepGas(n, false, (covered, why) -> {
             if (sweepRun != run) return;
-            orderStatus = sweepSummary(sweepLines, false, true) + "\nSweep stopped watching (no answer) — parts already locked continue; unmatched ones refund automatically.";
-            endSweep();
-        };
-        armSweepWatchdog(SwapEngine.SENDABLE_WAIT_MS + SWEEP_LEG_TIMEOUT_MS, stalled);
-        engine.sellSweep(parts, new SwapEngine.SellSweepHost() {
-            @Override public void start(int part, SwapEngine.SellPart p, List<String> coins, String coinsTotal, SwapEngine.StartCb cb) {
-                startLeg(p.maker, p.symbol, true, p.sell, p.buy, coins, coinsTotal, cb);   // the stale-maker re-check, per part
+            final List<SwapEngine.SellPart> parts = new ArrayList<>();
+            for (int k = 0; k < covered; k++) {
+                SweepLeg leg = plan.legs.get(k);
+                parts.add(new SwapEngine.SellPart(leg.maker, leg.minima, "USDT", leg.usdt));
             }
-            @Override public void report(List<String> lines, boolean finished) {
+            final List<String> refused = new ArrayList<>();
+            for (int k = covered; k < n; k++)
+                refused.add("Part " + (k + 1) + " of " + n + " (" + plan.legs.get(k).minima + " " + ccy() + "): " + why);
+            if (parts.isEmpty()) { orderStatus = sweepSummary(refused, true, true); endSweep(); return; }
+            // re-armed on EVERY report, so it fires only once the engine has been silent for the whole wait (the
+            // split's mining, then the scaled cap) plus one part's start.
+            final Runnable stalled = () -> {
                 if (sweepRun != run) return;
-                sweepLines.clear(); sweepLines.addAll(lines);
-                orderStatus = sweepSummary(lines, finished, true);
-                if (finished) { endSweep(); return; }
-                armSweepWatchdog(SwapEngine.SENDABLE_WAIT_MS + SWEEP_LEG_TIMEOUT_MS, stalled);
-                render();
-            }
+                orderStatus = sweepSummary(sweepLines, false, true) + "\nSweep stopped watching (no answer) — parts already locked continue; unmatched ones refund automatically.";
+                endSweep();
+            };
+            armSweepWatchdog(quiet, stalled);
+            engine.sellSweep(parts, new SwapEngine.SellSweepHost() {
+                @Override public void start(int part, SwapEngine.SellPart p, List<String> coins, String coinsTotal, SwapEngine.StartCb cb) {
+                    if (sweepRun != run) { cb.err(SwapEngine.NOT_STARTED_PREFIX + " The sweep was stopped."); return; }
+                    startLeg(p.maker, p.symbol, true, p.sell, p.buy, coins, coinsTotal, null, null, cb);   // the stale-maker re-check, per part
+                }
+                @Override public void report(List<String> lines, boolean finished) {
+                    if (sweepRun != run) return;
+                    sweepLines.clear(); sweepLines.addAll(lines);
+                    // the engine numbers the parts it ran (1..covered of covered); the refused ones keep their place
+                    List<String> all = new ArrayList<>();
+                    for (String l : lines) all.add(covered == n ? l : l.replaceFirst("^Part (\\d+) of " + covered + " ", "Part $1 of " + n + " "));
+                    all.addAll(refused);
+                    orderStatus = sweepSummary(all, finished, true);
+                    if (finished) { endSweep(); return; }
+                    armSweepWatchdog(quiet, stalled);
+                    render();
+                }
+            });
         });
     }
 
     private void startBuySweep(SweepPlan plan) {
         final SweepPlan run = plan;
+        final int n = plan.legs.size();
         final List<String> heads = new ArrayList<>();
-        for (int k = 0; k < plan.legs.size(); k++)
-            heads.add("Part " + (k + 1) + " of " + plan.legs.size() + " (" + plan.legs.get(k).minima + " " + ccy() + "): ");
+        for (int k = 0; k < n; k++)
+            heads.add("Part " + (k + 1) + " of " + n + " (" + plan.legs.get(k).minima + " " + ccy() + "): ");
         final BuySweep[] sweep = {null};
+        final String[][] noticeCoins = new String[n][];
+        final List<String> held = new ArrayList<>();   // notice coins still held for a part that has not answered
+        final long quiet = SwapEngine.NOTICE_COINS_WAIT_MS + SWEEP_LEG_TIMEOUT_MS;
         final Runnable stalled = () -> { if (sweepRun == run && sweep[0] != null) sweep[0].stalled(); };
         sweep[0] = new BuySweep(heads, new BuySweep.Host() {
-            @Override public void start(int part, BuySweep.NoticeCb cb) {
+            @Override public void start(int part, Runnable posted, SwapEngine.StartCb cb) {
                 SweepLeg leg = run.legs.get(part);
-                startLeg(leg.maker, "USDT", false, leg.minima, leg.usdt, cb);
+                final String[] coin = noticeCoins[part];
+                if (sweepRun != run) { free(coin); cb.err(SwapEngine.NOT_STARTED_PREFIX + " The sweep was stopped."); return; }
+                startLeg(leg.maker, "USDT", false, leg.minima, leg.usdt, null, null, coin, posted, new SwapEngine.StartCb() {
+                    @Override public boolean onPrepared(String hash) { return cb.onPrepared(hash); }
+                    @Override public void ok(String hash) { free(coin); cb.ok(hash); }
+                    @Override public void err(String m) { free(coin); cb.err(m); }
+                });
+            }
+            private void free(String[] coin) {
+                if (coin == null) return;
+                held.remove(coin[0]);
+                SwapEngine.releaseNoticeCoins(java.util.Collections.singleton(coin[0]));
             }
             @Override public void report(List<String> lines, boolean finished) {
                 if (sweepRun != run) return;
                 sweepLines.clear(); sweepLines.addAll(lines);
                 orderStatus = sweepSummary(lines, finished, false) + (finished ? "\nWatching for counterparties." : "");
-                if (finished) { endSweep(); return; }
-                armSweepWatchdog(SWEEP_LEG_TIMEOUT_MS, stalled);   // per step: a start, or a notice, that never answers
+                if (finished) { SwapEngine.releaseNoticeCoins(new ArrayList<>(held)); held.clear(); endSweep(); return; }
+                armSweepWatchdog(quiet, stalled);
                 render();
             }
         });
-        sweep[0].start();
+        armSweepWatchdog(quiet, stalled);
+        sweep[0].waiting("checking the Ethereum wallet's gas for every part");
+        engine.sweepGas(n, true, (covered, why) -> {
+            if (sweepRun != run) return;
+            for (int k = covered; k < n; k++) sweep[0].refuse(k, why);
+            if (covered == 0 || sweep[0].over()) return;
+            // ONE approval for every covered part before any starts: each part's own allowance check then sends nothing
+            java.math.BigDecimal total = java.math.BigDecimal.ZERO;
+            for (int k = 0; k < covered; k++) total = total.add(new java.math.BigDecimal(run.legs.get(k).usdt));
+            sweep[0].waiting("checking the USDT approval for every part");
+            engine.sweepAllowance("USDT", total.toPlainString(), notApproved -> {
+                if (sweepRun != run) return;
+                if (notApproved != null) { for (int k = 0; k < covered; k++) sweep[0].refuse(k, notApproved); return; }
+                sweep[0].waiting("picking one MINIMA notice coin per part");
+                engine.noticeCoins(covered, () -> sweepRun == run, new SwapEngine.NoticeCoinsCb() {
+                    @Override public void ready(List<String[]> perPart) {
+                        for (int k = 0; k < perPart.size() && k < n; k++) {
+                            noticeCoins[k] = perPart.get(k);
+                            if (perPart.get(k) != null) held.add(perPart.get(k)[0]);
+                        }
+                        if (sweepRun != run) { SwapEngine.releaseNoticeCoins(new ArrayList<>(held)); held.clear(); return; }
+                        sweep[0].startAll();
+                    }
+                    @Override public void waiting(String why) { if (sweepRun == run) sweep[0].waiting(why); }
+                });
+            });
+        });
     }
 
     // ---- UI ----
@@ -2884,7 +2958,9 @@ public class MainActivity extends AppCompatActivity {
         }
 
         TextView note = new TextView(this);
-        note.setText("Parts run one at a time. If one can't start we stop and you keep the rest; unmatched parts auto-refund after the timelock.");
+        note.setText(sell
+                ? "Every part is its own swap, best price first. Each part locks as soon as the one before it has posted its lock; none waits for another to settle. A part that can't start is skipped with the reason and the others go on; an unmatched part auto-refunds after the timelock."
+                : "Every part is its own swap, best price first. Each part tells its maker first and locks its USDT only once that notice is accepted; the next part starts as soon as that notice is posted, and none waits for another to settle. A part that can't start is skipped with the reason and the others go on; an unmatched part auto-refunds after the timelock.");
         note.setTextColor(Design.DIM2()); note.setTextSize(11.5f); note.setTypeface(Design.sans()); note.setLineSpacing(dp(2), 1f); note.setPadding(0, dp(8), 0, dp(2));
         box.addView(note);
 

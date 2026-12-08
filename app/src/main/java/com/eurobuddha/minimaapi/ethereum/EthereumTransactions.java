@@ -203,6 +203,15 @@ public final class EthereumTransactions {
             save(key,rows,chain,address);
             authorize.run();
             row.phase="POSTING";save(key,rows,chain,address);
+            // AtomiX 0.2.73 (sixth review, S1): the last check before the bytes leave, after the durable POSTING write (which
+            // can be slow). A refusal here sent nothing: the row is dropped, as an unsent PREPARED row is, so no later send of
+            // this account re-broadcasts it. If that drop cannot be saved the row stays POSTING and is reported uncertain.
+            try { authorize.run(); }
+            catch(RuntimeException refused) {
+                rows.remove(row);
+                try { save(key,rows,chain,address); } catch(Exception unavailable) { throw new Uncertain(row.latestHash()); }
+                throw refused;
+            }
             return broadcast(rpc,row,key,rows,chain,address);
         }
     }
