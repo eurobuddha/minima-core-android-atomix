@@ -17,8 +17,11 @@ android {
         // stranded itself. Realigned here while 122 is still an increase over 22.
         // 0.2.44: Trading Account parity with Dexicon 0.3.69 - "Search the archive again" + "About this account" in the wallet's
         // account row; the archive pass re-opens when the node lost the account's script rows; the seeds explained in setup.
-        versionCode 273
-        versionName "0.2.73"
+        // 0.2.74: 0.2.73 (never released) plus the seventh review: Ethereum gas is admitted in one step under one lock (the
+        // check and its grant), for every path that takes on new gas, and the MINIMA counter-leg responder admits its
+        // later withdraw before it locks.
+        versionCode 274
+        versionName "0.2.74"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
