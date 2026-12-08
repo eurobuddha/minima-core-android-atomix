@@ -20,8 +20,12 @@ android {
         // 0.2.74: 0.2.73 (never released) plus the seventh review: Ethereum gas is admitted in one step under one lock (the
         // check and its grant), for every path that takes on new gas, and the MINIMA counter-leg responder admits its
         // later withdraw before it locks.
-        versionCode 274
-        versionName "0.2.74"
+        // 0.2.75: the eighth review. A buy's maker keeps its withdraw gas from the moment its counter-leg is admitted until
+        // the withdraw mines: every unmined send is counted from the durable journal (restarts included), and forwards and
+        // sweep approvals are admitted too. Each sell sweep owns its grant; no funding reading, no new start; a withdraw or
+        // refund short of ETH is announced again every 10 minutes until it can go out.
+        versionCode 275
+        versionName "0.2.75"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }

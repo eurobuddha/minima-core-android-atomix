@@ -41,6 +41,7 @@ public class HandoverLivenessTest {
         when(w.address()).thenReturn(WALLET);
         engine = new SwapEngine(mock(NodeApi.class), mock(MinimaHtlc.class), db, w,
                 mock(Handler.class), mock(SwapEngine.Notifier.class));
+        engine.gasReadingForTest(java.math.BigInteger.TEN.pow(18));
         engine.setNetwork(rpc, EthNet.MAINNET);
         SwapEngine.clearRetryMarkersForTest();
         Handover.load(mock(SharedPreferences.class));   // not handed over
@@ -186,6 +187,7 @@ public class HandoverLivenessTest {
         EthWallet wallet = mock(EthWallet.class);
         when(wallet.ready()).thenReturn(true);
         SwapEngine e = new SwapEngine(mock(NodeApi.class), minima, db, wallet, mock(Handler.class), mock(SwapEngine.Notifier.class));
+        e.gasReadingForTest(java.math.BigInteger.TEN.pow(18));
         e.setMyMinimaPk("0x1234");
         e.setNetwork(rpc, EthNet.MAINNET);
         Order maker = new Order();

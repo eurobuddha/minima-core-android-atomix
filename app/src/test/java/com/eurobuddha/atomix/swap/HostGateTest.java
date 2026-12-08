@@ -45,6 +45,7 @@ public class HostGateTest {
         when(wallet.ready()).thenReturn(true);
         db = mock(SwapDb.class);
         engine = new SwapEngine(mock(NodeApi.class), minima, db, wallet, mock(Handler.class), mock(SwapEngine.Notifier.class));
+        engine.gasReadingForTest(java.math.BigInteger.TEN.pow(18));
         engine.setMyMinimaPk(MY_PK);
         engine.setMyPubkeys(Collections.singleton(MY_PK));
         engine.setNetwork(mock(EthRpc.class), EthNet.MAINNET);

@@ -77,6 +77,7 @@ public class ParallelSellSweepTest {
         when(ui.post(any())).thenAnswer(i -> { ((Runnable) i.getArgument(0)).run(); return true; });
         when(ui.postDelayed(any(), anyLong())).thenAnswer(i -> { ((Runnable) i.getArgument(0)).run(); return true; });
         engine = new SwapEngine(mock(NodeApi.class), minima, db, wallet, ui, mock(SwapEngine.Notifier.class));
+        engine.gasReadingForTest(java.math.BigInteger.TEN.pow(18));
         engine.setMyMinimaPk("0x" + "bb".repeat(32));
         engine.setMyPubkeys(Collections.singleton("0x" + "bb".repeat(32)));
         engine.setNetwork(mock(EthRpc.class), EthNet.MAINNET);
@@ -418,6 +419,7 @@ public class ParallelSellSweepTest {
         when(wallet.ready()).thenReturn(true);
         when(wallet.address()).thenReturn("0x" + "34".repeat(20));
         SwapEngine e = new SwapEngine(mock(NodeApi.class), minima, db, wallet, ui, mock(SwapEngine.Notifier.class));
+        e.gasReadingForTest(java.math.BigInteger.TEN.pow(18));
         e.setMyMinimaPk("0x" + "bb".repeat(32));
         e.setMyPubkeys(Collections.singleton("0x" + "bb".repeat(32)));
         e.setNetwork(mock(EthRpc.class), EthNet.MAINNET);

@@ -151,6 +151,7 @@ public class HandoverTest {
         when(wallet.ready()).thenReturn(true);
         SwapDb swaps = mock(SwapDb.class);
         SwapEngine e = new SwapEngine(mock(NodeApi.class), minima, swaps, wallet, mock(Handler.class), mock(SwapEngine.Notifier.class));
+        e.gasReadingForTest(java.math.BigInteger.TEN.pow(18));
         e.setMyMinimaPk("0x1234");
         e.setNetwork(mock(EthRpc.class), EthNet.MAINNET);
         final boolean[] startingSeen = {false};
